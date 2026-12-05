@@ -184,8 +184,34 @@ def write_inputs(run: Path, *, nwo: str, number: int, base: str, head: str, diff
     return pr_json
 
 
+CONFIG_HOME = Path(os.environ.get("REV_ENGINE_CONFIG", Path.home() / ".config" / "rev-engine"))
+
+
+def local_credentials() -> dict[str, str]:
+    """Credentials kept in ~/.config/rev-engine, for variables not already set.
+
+    `env` holds KEY=VALUE lines; `claude-oauth-token` holds a bare token from
+    `claude setup-token`. Without one, `claude -p` falls back to the macOS
+    keychain, which a locked or SSH session cannot read ("Not logged in").
+    """
+    found: dict[str, str] = {}
+    env_file = CONFIG_HOME / "env"
+    if env_file.is_file():
+        for line in env_file.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.removeprefix("export ").split("=", 1)
+            found[key.strip()] = value.strip().strip("'\"")
+    token_file = CONFIG_HOME / "claude-oauth-token"
+    if token_file.is_file() and (token := token_file.read_text().strip()):
+        found["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    return {key: value for key, value in found.items() if value and key not in os.environ}
+
+
 def build_env(run: Path, *, nwo: str, number: int, base: str, head: str, repo: Path, settings: dict[str, str]) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("RB_")}
+    env.update(local_credentials())
     env.update(
         {
             "RB_NWO": nwo,
