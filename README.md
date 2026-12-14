@@ -28,18 +28,32 @@ an unmerged third-party fork that adds the `claude-code` engine). With
 
 ### Credentials
 
-The reviewer runs on the login the installed `claude` CLI already holds, so
-`claude login` once is the whole setup: there is no static token to expire, and
-the CLI refreshes its own. The wrapper removes `CLAUDE_CODE_OAUTH_TOKEN` from the
-reviewer's environment so a token exported in your shell cannot quietly take over.
+Each review tries the saved setup token first, then falls back to the login the
+installed `claude` CLI already holds. The token lives at
+`~/.config/rev-engine/claude-oauth-token` (from `claude setup-token`), which is also
+what an SSH session needs when the macOS keychain is locked — that keychain is
+where the CLI keeps its login.
 
-A token from `claude setup-token`, kept at `~/.config/rev-engine/claude-oauth-token`,
-is used only when asked for with `--setup-token` or `REV_ENGINE_SETUP_TOKEN=1`.
-That is what an SSH session needs when the macOS keychain is locked, because that
-keychain is where the CLI stores its login. `doctor` names which of the two is in
-use. Other variables for the reviewer — an `OPENROUTER_API_KEY` for `--engine api`,
+The fall back is deliberate rather than automatic for every failure: it happens
+only when the attempt failed on *credentials* — an expired or invalid token, a
+signed-out keychain, or an account out of usage credits. A review that failed on a
+real error (a spent time budget, no findings submitted) is reported, not retried,
+so a broken run is never quietly re-billed. In practice a dead token costs about
+two seconds before the installed login takes over.
+
+Pin one source with `--setup-token` (token only, what an SSH session may want) or
+`--login-only` (installed login only). `REV_ENGINE_AUTH=token|login|auto` does the
+same from the environment, and `REV_ENGINE_SETUP_TOKEN=1` still means `token`.
+`doctor` prints the plan; `--dry-run` prints the `auth` line for the run. Each
+attempt gets its own log (`logs/reviewer.log`, then
+`logs/reviewer-installed-login.log`) and is recorded under `meta.attempts` in
+`run.json` with its source, exit code and duration.
+
+Other variables for the reviewer — an `OPENROUTER_API_KEY` for `--engine api`,
 say — go in `~/.config/rev-engine/env` as `KEY=VALUE` lines, and never override a
-name already set in the environment.
+name already set in the environment. `CLAUDE_CODE_OAUTH_TOKEN` is removed from the
+reviewer's environment, so neither a shell export nor a stale line in that file can
+override the credential the plan chose.
 
 RevEngine itself is Apache-2.0, copyright Laude Institute. This repository is
 only the local runner; it contains none of their code.
@@ -91,14 +105,15 @@ as the base version and the diff is the same three-dot diff the PR page shows.
 | `--fit` | `RB_CONFIG_FIT` | off |
 | `--set KEY=VALUE` | `RB_CONFIG_<KEY>` | — |
 
-One flag is not a container setting: `--setup-token` (or `REV_ENGINE_SETUP_TOKEN=1`)
-drives `claude` with the token from `claude setup-token` instead of the installed
-CLI's login.
+Two flags are not container settings: `--setup-token` drives `claude` with only the
+saved setup token, and `--login-only` with only the installed CLI's login. The
+default tries the token, then falls back on a credential failure. See
+[Credentials](#credentials).
 
 `--engine claude-code` runs each pass through `claude -p` against your local
 Claude Code login, serving the reviewer's read-only tools back over a loopback
-MCP server. It has no API key and reports cost at API prices in the log.
-`--setup-token` swaps the installed login for the saved setup token.
+MCP server. It has no API key and reports cost at API prices in the log, and it
+takes its credential from the plan described under [Credentials](#credentials).
 `--engine api` calls OpenRouter and needs `OPENROUTER_API_KEY`.
 
 ## Three passes

@@ -7,11 +7,13 @@ This wrapper reproduces that contract on the local filesystem, so the reviewer
 runs as a plain Node program with no Docker image and no GitHub Action.
 
 Credentials
-  The reviewer runs on the login the installed `claude` CLI already holds, so
-  there is no static token to expire and no second account's quota is spent.
-  A token from `claude setup-token` (kept at ~/.config/rev-engine/claude-oauth-token)
-  is used only with --setup-token or REV_ENGINE_SETUP_TOKEN=1, which an SSH
-  session with a locked macOS keychain still needs.
+  The reviewer tries the token from `claude setup-token` (kept at
+  ~/.config/rev-engine/claude-oauth-token) first, then falls back to the login
+  the installed `claude` CLI holds. The fall back happens only when the attempt
+  failed on credentials — an expired token, a signed-out keychain, or an account
+  out of usage credits — so a token from the wrong account costs seconds, not a
+  review. --setup-token or --login-only pins one source; REV_ENGINE_AUTH=token,
+  REV_ENGINE_AUTH=login or REV_ENGINE_AUTH=auto does the same from the environment.
 
 Modes
   branch   Review the committed diff of the current branch against its merge-base
@@ -195,17 +197,73 @@ CONFIG_HOME = Path(os.environ.get("REV_ENGINE_CONFIG", Path.home() / ".config" /
 SETUP_TOKEN_FILE = CONFIG_HOME / "claude-oauth-token"
 
 
-def use_setup_token(flag: bool = False) -> bool:
-    """Whether to drive the reviewer with a `claude setup-token` token.
+AUTH_MODES = ("auto", "token", "login")
 
-    The default is the login the installed `claude` CLI already holds, so
-    there is no static token to age out or to spend a different account's
-    quota. A setup token is opt-in because only a locked macOS keychain (an
-    SSH session) needs one.
+# Text a failed `claude` run leaves in its log when the credential, not the
+# review, is the problem. Only these failures are retried on the other
+# credential: a review that failed on a real error is reported, not re-billed.
+CREDENTIAL_FAILURES = (
+    "not logged in",
+    "invalid api key",
+    "invalid_api_key",
+    "authentication_error",
+    "permission_error",
+    "unauthorized",
+    "oauth token",
+    "token has expired",
+    "token expired",
+    "hit your weekly limit",
+    "out of usage credits",
+    "credit balance",
+    "insufficient credit",
+)
+
+AUTH_LABELS = {"setup-token": "setup token", "installed-login": "installed claude login"}
+
+
+def auth_mode(setup_flag: bool = False, login_flag: bool = False) -> str:
+    """Which credential the reviewer should use: the setup token first, the
+    installed CLI's own login, or both in that order (the default)."""
+    if setup_flag and login_flag:
+        raise Fail("--setup-token and --login-only are opposites; pass one")
+    if setup_flag:
+        return "token"
+    if login_flag:
+        return "login"
+    override = os.environ.get("REV_ENGINE_AUTH", "").strip().lower()
+    if override in AUTH_MODES:
+        return override
+    if os.environ.get("REV_ENGINE_SETUP_TOKEN", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return "token"
+    return "auto"
+
+
+def installed_login() -> dict:
+    """What `claude auth status` reports about the installed CLI's own login."""
+    try:
+        return json.loads(sh(["claude", "auth", "status"], check=False).stdout)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return {}
+
+
+def setup_token_available() -> bool:
+    return SETUP_TOKEN_FILE.is_file() and bool(SETUP_TOKEN_FILE.read_text().strip())
+
+
+def auth_sources(mode: str) -> list[str]:
+    """The credential sources to try, in order.
+
+    `auto` tries the saved setup token first and falls back to the installed
+    login when that fails on credentials, so a token minted from an account
+    that has run out costs one fast failed attempt, not the whole review.
     """
-    if flag:
-        return True
-    return os.environ.get("REV_ENGINE_SETUP_TOKEN", "").strip().lower() in {"1", "true", "yes", "on"}
+    if mode == "token":
+        if not setup_token_available():
+            raise Fail(f"--setup-token / REV_ENGINE_AUTH=token needs a token in {SETUP_TOKEN_FILE}")
+        return ["setup-token"]
+    if mode == "login":
+        return ["installed-login"]
+    return (["setup-token"] if setup_token_available() else []) + ["installed-login"]
 
 
 def local_credentials(setup_token: bool = False) -> dict[str, str]:
@@ -231,18 +289,17 @@ def local_credentials(setup_token: bool = False) -> dict[str, str]:
 
 
 def claude_credentials(setup_token: bool) -> dict[str, str]:
-    """The Claude credential source for the reviewer, and how it was chosen.
+    """The Claude credential for one attempt.
 
     With `setup_token`, the token from `claude setup-token` is read from
-    `~/.config/rev-engine/claude-oauth-token`; a missing file is a usage error
-    rather than a silent fall back to the login. Without it, nothing is set,
-    so `claude -p` uses the installed CLI's own login and refreshes it itself.
+    `~/.config/rev-engine/claude-oauth-token`. Without it, nothing is set, so
+    `claude -p` uses the installed CLI's own login and refreshes it itself.
     """
     if not setup_token:
         return {}
-    if not SETUP_TOKEN_FILE.is_file() or not (token := SETUP_TOKEN_FILE.read_text().strip()):
+    if not setup_token_available():
         raise Fail(f"a setup token was requested but {SETUP_TOKEN_FILE} is missing or empty")
-    return {"CLAUDE_CODE_OAUTH_TOKEN": token}
+    return {"CLAUDE_CODE_OAUTH_TOKEN": SETUP_TOKEN_FILE.read_text().strip()}
 
 
 def build_env(run: Path, *, nwo: str, number: int, base: str, head: str, repo: Path, settings: dict[str, str],
@@ -291,8 +348,8 @@ def engine_home() -> Path:
     return home
 
 
-def run_reviewer(home: Path, env: dict[str, str], run: Path, quiet: bool) -> int:
-    log_path = run / "logs" / "reviewer.log"
+def run_reviewer(home: Path, env: dict[str, str], run: Path, quiet: bool, log_name: str = "reviewer.log") -> int:
+    log_path = run / "logs" / log_name
     note(f"reviewing with the rev-engine in {home}")
     note(f"run directory {run}")
     with log_path.open("w") as log:
@@ -425,10 +482,11 @@ def do_branch(args, settings: dict[str, str]) -> int:
     run = new_run_dir(f"branch-{nwo_of(repo).replace('/', '-')}-{head[:8]}")
     pr_json = write_inputs(run, nwo=nwo_of(repo), number=args.pr_number, base=base,
                            head=head, diff=diff, title=f"[branch] {title}", body=body)
+    sources = auth_sources(auth_mode(args.setup_token, args.login_only))
     env = build_env(run, nwo=nwo_of(repo), number=args.pr_number, base=base, head=head,
-                    repo=repo, settings=settings, setup_token=use_setup_token(args.setup_token))
+                    repo=repo, settings=settings, setup_token=sources[0] == "setup-token")
     return finish(args, run, env, settings, mode="branch", repo=repo, base=base, head=head,
-                  number=args.pr_number, pr_json=pr_json)
+                  number=args.pr_number, pr_json=pr_json, sources=sources)
 
 
 def do_pr(args, settings: dict[str, str]) -> int:
@@ -471,10 +529,11 @@ def do_pr(args, settings: dict[str, str]) -> int:
                                diff=diff, title=data.get("title", ""), body=data.get("body", "") or "")
         if args.prior != "off":
             collect_prior(args, run, nwo_of(repo), args.number)
+        sources = auth_sources(auth_mode(args.setup_token, args.login_only))
         env = build_env(run, nwo=nwo_of(repo), number=args.number, base=base, head=head,
-                        repo=worktree, settings=settings, setup_token=use_setup_token(args.setup_token))
+                        repo=worktree, settings=settings, setup_token=sources[0] == "setup-token")
         return finish(args, run, env, settings, mode="pr", repo=repo, base=base, head=head,
-                      number=args.number, pr_json=pr_json)
+                      number=args.number, pr_json=pr_json, sources=sources)
     finally:
         if created and not args.keep:
             sh(["git", "worktree", "remove", "--force", str(worktree)], cwd=repo, check=False)
@@ -506,23 +565,62 @@ def collect_prior(args, run: Path, nwo: str, number: int) -> None:
         note("could not collect earlier review decisions; reviewing without them")
 
 
+def credential_failure(log_path: Path) -> bool:
+    """Whether a failed attempt failed on its credential rather than the review."""
+    try:
+        text = log_path.read_text(errors="replace").lower()
+    except OSError:
+        return False
+    return any(pattern in text for pattern in CREDENTIAL_FAILURES)
+
+
+def attempt_env(base: dict[str, str], source: str) -> dict[str, str]:
+    """The reviewer environment for one credential source."""
+    env = dict(base)
+    if source == "setup-token":
+        env.update(claude_credentials(True))
+    else:
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    return env
+
+
 def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mode: str,
-           repo: Path, base: str, head: str, number: int, pr_json: dict) -> int:
+           repo: Path, base: str, head: str, number: int, pr_json: dict,
+           sources: list[str] | None = None) -> int:
     home = engine_home()
     if args.dry_run:
         say(f"  run directory {run}")
         say(f"  repo    {env['RB_REPO']}\n  base    {env['RB_BASE']}\n  head    {env['RB_HEAD']}"
             f"\n  diff    {env['RB_DIFF']} ({len((run / 'pr' / 'diff.patch').read_text().splitlines())} lines)")
-        say(f"  auth    {'setup token ' + str(SETUP_TOKEN_FILE) if use_setup_token(args.setup_token) else 'installed claude login'}")
+        plan = " then ".join(AUTH_LABELS[source] for source in (sources or ["installed-login"]))
+        falls_back = " (falls back only on a credential failure)" if len(sources or []) > 1 else ""
+        say(f"  auth    {plan}{falls_back}")
         for key in sorted(k for k in env if k.startswith("RB_CONFIG_")):
             say(f"  {key}={env[key]}")
         if (run / "pr" / "prior.json").is_file():
             decided = len((load_json(run / "pr" / "prior.json") or {}).get("findings", []))
             say(f"  prior   {decided} earlier finding(s) carried in")
         return 0
-    started = time.time()
-    code = run_reviewer(home, env, run, args.quiet)
-    seconds = time.time() - started
+    attempts = [(source, attempt_env(env, source)) for source in (sources or ["installed-login"])]
+    results: list[dict] = []
+    code = 1
+    seconds = 0.0
+    for index, (source, source_env) in enumerate(attempts):
+        log_name = "reviewer.log" if index == 0 else f"reviewer-{source}.log"
+        started = time.time()
+        code = run_reviewer(home, source_env, run, args.quiet, log_name=log_name)
+        seconds = time.time() - started
+        results.append({"source": source, "exit": code, "seconds": round(seconds, 1),
+                        "log": str(run / "logs" / log_name)})
+        if code == 0:
+            if index:
+                note(f"the review came from the {AUTH_LABELS[source]}, after {index} failed attempt(s)")
+            break
+        following = attempts[index + 1:]
+        if following and credential_failure(run / "logs" / log_name):
+            note(f"the {AUTH_LABELS[source]} failed on credentials; retrying with the {AUTH_LABELS[following[0][0]]}")
+            continue
+        break
     meta = {
         "mode": mode,
         "repo": nwo_of(repo),
@@ -534,6 +632,8 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
         "seconds": seconds,
         "run_dir": str(run),
         "exit": code,
+        "auth": results[-1]["source"],
+        "attempts": results,
     }
     (run / "run.json").write_text(json.dumps({"meta": meta, "settings": settings,
                                               "env": {k: v for k, v in env.items() if k.startswith("RB_")}},
@@ -541,7 +641,8 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
     shown, high = render(run, meta, args.json)
 
     if code != 0:
-        note(f"the reviewer failed; log at {run / 'logs' / 'reviewer.log'}")
+        logs = [row["log"] for row in results]
+        note("the reviewer failed; log at " + ", ".join(logs))
         return 1
     threshold = args.fail_on
     if threshold != "none":
@@ -590,26 +691,32 @@ def do_doctor(args) -> int:
     claude = shutil.which("claude")
     if claude:
         version = sh(["claude", "--version"], check=False).stdout.strip()
-        if use_setup_token():
-            if SETUP_TOKEN_FILE.is_file() and SETUP_TOKEN_FILE.read_text().strip():
-                say(f"  claude    {version} — setup token from {SETUP_TOKEN_FILE}")
-            else:
-                ok = False
-                say(f"  claude    {version} — setup token MISSING; {SETUP_TOKEN_FILE} is empty or absent")
+        login = installed_login()
+        if login.get("loggedIn"):
+            account = login.get("email") or "unknown account"
+            plan = login.get("subscriptionType") or login.get("authMethod") or "unknown plan"
+            login_note = f"installed login {account} ({plan})"
         else:
-            try:
-                login = json.loads(sh(["claude", "auth", "status"], check=False).stdout)
-            except (json.JSONDecodeError, TypeError):
-                login = {}
-            if login.get("loggedIn"):
-                account = login.get("email") or "unknown account"
-                plan = login.get("subscriptionType") or login.get("authMethod") or "unknown plan"
-                say(f"  claude    {version} — installed login {account} ({plan})")
+            login_note = "installed login MISSING (run `claude login`)"
+        try:
+            sources = auth_sources(auth_mode())
+        except Fail as error:
+            ok = False
+            sources = []
+            say(f"  claude    {version} — {error}")
+        if sources:
+            if sources == ["setup-token"]:
+                say(f"  claude    {version} — setup token {SETUP_TOKEN_FILE} only, no fall back")
+            elif sources[0] == "setup-token":
+                say(f"  claude    {version} — setup token first, then the {login_note}")
+                if not login.get("loggedIn"):
+                    ok = False
             else:
-                ok = False
-                say(f"  claude    {version} — not logged in; run `claude login`")
-            if SETUP_TOKEN_FILE.is_file():
-                say(f"  token     {SETUP_TOKEN_FILE.name} kept for --setup-token, not used by default")
+                say(f"  claude    {version} — {login_note}")
+                if not login.get("loggedIn"):
+                    ok = False
+                if setup_token_available():
+                    say(f"  token     {SETUP_TOKEN_FILE.name} present but unused (login-only)")
     else:
         ok = False
         say("  claude    missing (needed for --engine claude-code)")
@@ -655,8 +762,10 @@ def add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--fail-on", choices=["none", "high", "medium", "low"], default="none",
                         help="exit 3 when findings reach this severity")
     parser.add_argument("--setup-token", action="store_true",
-                        help="use the token from `claude setup-token` instead of the installed CLI's login "
-                             "(needed when the macOS keychain is locked, e.g. over SSH)")
+                        help="use only the token from `claude setup-token`, with no fall back to the "
+                             "installed CLI's login (default: that token first, then the login)")
+    parser.add_argument("--login-only", action="store_true",
+                        help="use only the installed CLI's login, never the saved setup token")
     parser.add_argument("--set", action="append", metavar="KEY=VALUE", default=[],
                         help="raw RB_CONFIG_<KEY>=VALUE override, repeatable")
 
