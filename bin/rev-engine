@@ -6,6 +6,13 @@ it reads a pull request from a fixed mount layout, then writes a findings file.
 This wrapper reproduces that contract on the local filesystem, so the reviewer
 runs as a plain Node program with no Docker image and no GitHub Action.
 
+Credentials
+  The reviewer runs on the login the installed `claude` CLI already holds, so
+  there is no static token to expire and no second account's quota is spent.
+  A token from `claude setup-token` (kept at ~/.config/rev-engine/claude-oauth-token)
+  is used only with --setup-token or REV_ENGINE_SETUP_TOKEN=1, which an SSH
+  session with a locked macOS keychain still needs.
+
 Modes
   branch   Review the committed diff of the current branch against its merge-base
            with the base branch. Pre-PR: same place Steward runs.
@@ -185,14 +192,29 @@ def write_inputs(run: Path, *, nwo: str, number: int, base: str, head: str, diff
 
 
 CONFIG_HOME = Path(os.environ.get("REV_ENGINE_CONFIG", Path.home() / ".config" / "rev-engine"))
+SETUP_TOKEN_FILE = CONFIG_HOME / "claude-oauth-token"
 
 
-def local_credentials() -> dict[str, str]:
-    """Credentials kept in ~/.config/rev-engine, for variables not already set.
+def use_setup_token(flag: bool = False) -> bool:
+    """Whether to drive the reviewer with a `claude setup-token` token.
 
-    `env` holds KEY=VALUE lines; `claude-oauth-token` holds a bare token from
-    `claude setup-token`. Without one, `claude -p` falls back to the macOS
-    keychain, which a locked or SSH session cannot read ("Not logged in").
+    The default is the login the installed `claude` CLI already holds, so
+    there is no static token to age out or to spend a different account's
+    quota. A setup token is opt-in because only a locked macOS keychain (an
+    SSH session) needs one.
+    """
+    if flag:
+        return True
+    return os.environ.get("REV_ENGINE_SETUP_TOKEN", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def local_credentials(setup_token: bool = False) -> dict[str, str]:
+    """Extra variables kept in ~/.config/rev-engine, for names not already set.
+
+    `env` holds KEY=VALUE lines. Claude credentials are not taken from here:
+    `CLAUDE_CODE_OAUTH_TOKEN` is skipped unless a setup token was asked for,
+    because a token in this file would silently override the CLI's own login
+    and bill whichever account minted it.
     """
     found: dict[str, str] = {}
     env_file = CONFIG_HOME / "env"
@@ -203,15 +225,35 @@ def local_credentials() -> dict[str, str]:
                 continue
             key, value = line.removeprefix("export ").split("=", 1)
             found[key.strip()] = value.strip().strip("'\"")
-    token_file = CONFIG_HOME / "claude-oauth-token"
-    if token_file.is_file() and (token := token_file.read_text().strip()):
-        found["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    if not setup_token:
+        found.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     return {key: value for key, value in found.items() if value and key not in os.environ}
 
 
-def build_env(run: Path, *, nwo: str, number: int, base: str, head: str, repo: Path, settings: dict[str, str]) -> dict[str, str]:
+def claude_credentials(setup_token: bool) -> dict[str, str]:
+    """The Claude credential source for the reviewer, and how it was chosen.
+
+    With `setup_token`, the token from `claude setup-token` is read from
+    `~/.config/rev-engine/claude-oauth-token`; a missing file is a usage error
+    rather than a silent fall back to the login. Without it, nothing is set,
+    so `claude -p` uses the installed CLI's own login and refreshes it itself.
+    """
+    if not setup_token:
+        return {}
+    if not SETUP_TOKEN_FILE.is_file() or not (token := SETUP_TOKEN_FILE.read_text().strip()):
+        raise Fail(f"a setup token was requested but {SETUP_TOKEN_FILE} is missing or empty")
+    return {"CLAUDE_CODE_OAUTH_TOKEN": token}
+
+
+def build_env(run: Path, *, nwo: str, number: int, base: str, head: str, repo: Path, settings: dict[str, str],
+              setup_token: bool = False) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("RB_")}
-    env.update(local_credentials())
+    env.update(local_credentials(setup_token))
+    env.update(claude_credentials(setup_token))
+    if not setup_token:
+        # A token exported into this shell would override the CLI login, which
+        # is exactly the behaviour the default is meant to avoid.
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     env.update(
         {
             "RB_NWO": nwo,
@@ -384,7 +426,7 @@ def do_branch(args, settings: dict[str, str]) -> int:
     pr_json = write_inputs(run, nwo=nwo_of(repo), number=args.pr_number, base=base,
                            head=head, diff=diff, title=f"[branch] {title}", body=body)
     env = build_env(run, nwo=nwo_of(repo), number=args.pr_number, base=base, head=head,
-                    repo=repo, settings=settings)
+                    repo=repo, settings=settings, setup_token=use_setup_token(args.setup_token))
     return finish(args, run, env, settings, mode="branch", repo=repo, base=base, head=head,
                   number=args.pr_number, pr_json=pr_json)
 
@@ -430,7 +472,7 @@ def do_pr(args, settings: dict[str, str]) -> int:
         if args.prior != "off":
             collect_prior(args, run, nwo_of(repo), args.number)
         env = build_env(run, nwo=nwo_of(repo), number=args.number, base=base, head=head,
-                        repo=worktree, settings=settings)
+                        repo=worktree, settings=settings, setup_token=use_setup_token(args.setup_token))
         return finish(args, run, env, settings, mode="pr", repo=repo, base=base, head=head,
                       number=args.number, pr_json=pr_json)
     finally:
@@ -471,6 +513,7 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
         say(f"  run directory {run}")
         say(f"  repo    {env['RB_REPO']}\n  base    {env['RB_BASE']}\n  head    {env['RB_HEAD']}"
             f"\n  diff    {env['RB_DIFF']} ({len((run / 'pr' / 'diff.patch').read_text().splitlines())} lines)")
+        say(f"  auth    {'setup token ' + str(SETUP_TOKEN_FILE) if use_setup_token(args.setup_token) else 'installed claude login'}")
         for key in sorted(k for k in env if k.startswith("RB_CONFIG_")):
             say(f"  {key}={env[key]}")
         if (run / "pr" / "prior.json").is_file():
@@ -547,9 +590,28 @@ def do_doctor(args) -> int:
     claude = shutil.which("claude")
     if claude:
         version = sh(["claude", "--version"], check=False).stdout.strip()
-        credentials = Path.home() / ".claude" / ".credentials.json"
-        say(f"  claude    {version} ({'credentials present' if credentials.exists() else 'not logged in'})")
+        if use_setup_token():
+            if SETUP_TOKEN_FILE.is_file() and SETUP_TOKEN_FILE.read_text().strip():
+                say(f"  claude    {version} — setup token from {SETUP_TOKEN_FILE}")
+            else:
+                ok = False
+                say(f"  claude    {version} — setup token MISSING; {SETUP_TOKEN_FILE} is empty or absent")
+        else:
+            try:
+                login = json.loads(sh(["claude", "auth", "status"], check=False).stdout)
+            except (json.JSONDecodeError, TypeError):
+                login = {}
+            if login.get("loggedIn"):
+                account = login.get("email") or "unknown account"
+                plan = login.get("subscriptionType") or login.get("authMethod") or "unknown plan"
+                say(f"  claude    {version} — installed login {account} ({plan})")
+            else:
+                ok = False
+                say(f"  claude    {version} — not logged in; run `claude login`")
+            if SETUP_TOKEN_FILE.is_file():
+                say(f"  token     {SETUP_TOKEN_FILE.name} kept for --setup-token, not used by default")
     else:
+        ok = False
         say("  claude    missing (needed for --engine claude-code)")
     if os.environ.get("OPENROUTER_API_KEY"):
         say("  openrouter key present (needed for --engine api)")
@@ -592,6 +654,9 @@ def add_common(parser: argparse.ArgumentParser) -> None:
                         help="build the inputs and print the reviewer's environment, then stop")
     parser.add_argument("--fail-on", choices=["none", "high", "medium", "low"], default="none",
                         help="exit 3 when findings reach this severity")
+    parser.add_argument("--setup-token", action="store_true",
+                        help="use the token from `claude setup-token` instead of the installed CLI's login "
+                             "(needed when the macOS keychain is locked, e.g. over SSH)")
     parser.add_argument("--set", action="append", metavar="KEY=VALUE", default=[],
                         help="raw RB_CONFIG_<KEY>=VALUE override, repeatable")
 

@@ -26,6 +26,21 @@ an unmerged third-party fork that adds the `claude-code` engine). With
 `gh`, and whether an OpenRouter key is present. Override locations with
 `REV_ENGINE_HOME` and `REV_ENGINE_CACHE`.
 
+### Credentials
+
+The reviewer runs on the login the installed `claude` CLI already holds, so
+`claude login` once is the whole setup: there is no static token to expire, and
+the CLI refreshes its own. The wrapper removes `CLAUDE_CODE_OAUTH_TOKEN` from the
+reviewer's environment so a token exported in your shell cannot quietly take over.
+
+A token from `claude setup-token`, kept at `~/.config/rev-engine/claude-oauth-token`,
+is used only when asked for with `--setup-token` or `REV_ENGINE_SETUP_TOKEN=1`.
+That is what an SSH session needs when the macOS keychain is locked, because that
+keychain is where the CLI stores its login. `doctor` names which of the two is in
+use. Other variables for the reviewer — an `OPENROUTER_API_KEY` for `--engine api`,
+say — go in `~/.config/rev-engine/env` as `KEY=VALUE` lines, and never override a
+name already set in the environment.
+
 RevEngine itself is Apache-2.0, copyright Laude Institute. This repository is
 only the local runner; it contains none of their code.
 
@@ -76,9 +91,14 @@ as the base version and the diff is the same three-dot diff the PR page shows.
 | `--fit` | `RB_CONFIG_FIT` | off |
 | `--set KEY=VALUE` | `RB_CONFIG_<KEY>` | — |
 
+One flag is not a container setting: `--setup-token` (or `REV_ENGINE_SETUP_TOKEN=1`)
+drives `claude` with the token from `claude setup-token` instead of the installed
+CLI's login.
+
 `--engine claude-code` runs each pass through `claude -p` against your local
 Claude Code login, serving the reviewer's read-only tools back over a loopback
 MCP server. It has no API key and reports cost at API prices in the log.
+`--setup-token` swaps the installed login for the saved setup token.
 `--engine api` calls OpenRouter and needs `OPENROUTER_API_KEY`.
 
 ## Three passes
