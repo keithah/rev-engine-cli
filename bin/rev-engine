@@ -47,25 +47,43 @@ from pathlib import Path
 
 DEFAULT_ENGINE_HOME = Path.home() / "work" / "rev-engine"
 CACHE_HOME = Path(os.environ.get("REV_ENGINE_CACHE", Path.home() / ".cache" / "rev-engine"))
+HERMES_HOME = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
 SEVERITIES = ["high", "medium", "low"]
 SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
+SWARM_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
 
 # Settings the container reads, spelled as the RB_CONFIG_* name the CLI exposes.
-SETTING_ENV = {
+# Kept as a fallback; available_settings() reads the real names from the engine.
+FALLBACK_SETTING_ENV = {
     "engine": "RB_CONFIG_ENGINE",
     "model": "RB_CONFIG_MODEL",
     "verifier": "RB_CONFIG_VERIFIER",
     "verify": "RB_CONFIG_VERIFY",
+    "recheck": "RB_CONFIG_RECHECK",
     "second_look": "RB_CONFIG_SECOND_LOOK",
+    "tests": "RB_CONFIG_TESTS",
     "min_severity": "RB_CONFIG_MIN_SEVERITY",
     "max_findings": "RB_CONFIG_MAX_FINDINGS",
     "time_budget": "RB_CONFIG_TIME_BUDGET",
     "max_turns": "RB_CONFIG_MAX_TURNS",
     "mode": "RB_CONFIG_MODE",
     "effort": "RB_CONFIG_EFFORT",
+    "verifier_effort": "RB_CONFIG_VERIFIER_EFFORT",
     "fit": "RB_CONFIG_FIT",
+    "fixes": "RB_CONFIG_FIXES",
     "follow_up": "RB_CONFIG_FOLLOW_UP",
     "retry_empty": "RB_CONFIG_RETRY_EMPTY",
+    "merge_verdict": "RB_CONFIG_MERGE_VERDICT",
+    "swarm": "RB_CONFIG_SWARM",
+    "naive": "RB_CONFIG_NAIVE",
+    "fallback": "RB_CONFIG_FALLBACK",
+}
+
+# Endpoint settings the engine reads unchanged; exported values pass through.
+ENDPOINT_ENV_NAMES = {
+    "RB_MODEL_BASE_URL", "RB_MODEL_API", "RB_MODEL_EXTRA_BODY", "RB_MODEL_EXTRA_BODY_BY_MODEL",
+    "RB_FALLBACK_BASE_URL", "RB_FALLBACK_API", "RB_FALLBACK_EXTRA_BODY", "RB_FALLBACK_EXTRA_BODY_BY_MODEL",
+    "RB_CONFIG_FALLBACK",
 }
 
 
@@ -204,6 +222,7 @@ AUTH_MODES = ("auto", "token", "login")
 # credential: a review that failed on a real error is reported, not re-billed.
 CREDENTIAL_FAILURES = (
     "not logged in",
+    "not signed in",
     "invalid api key",
     "invalid_api_key",
     "authentication_error",
@@ -213,9 +232,13 @@ CREDENTIAL_FAILURES = (
     "token has expired",
     "token expired",
     "hit your weekly limit",
+    "hit your 5-hour limit",
+    "usage limit",
     "out of usage credits",
     "credit balance",
     "insufficient credit",
+    "quota exceeded",
+    "rate_limit_error",
 )
 
 AUTH_LABELS = {"setup-token": "setup token", "installed-login": "installed claude login"}
@@ -302,10 +325,279 @@ def claude_credentials(setup_token: bool) -> dict[str, str]:
     return {"CLAUDE_CODE_OAUTH_TOKEN": SETUP_TOKEN_FILE.read_text().strip()}
 
 
+def read_kv_file(path: Path) -> dict[str, str]:
+    """KEY=VALUE lines from an env-style file; missing file gives an empty dict."""
+    found: dict[str, str] = {}
+    try:
+        text = path.read_text()
+    except OSError:
+        return found
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.removeprefix("export ").split("=", 1)
+        found[key.strip()] = value.strip().strip("'\"")
+    return found
+
+
+def available_settings(home: Path) -> dict[str, str]:
+    """The RB_CONFIG_* names this engine checkout reads, taken from its own source.
+
+    Mirrors upstream scripts/local.ts: new settings the reviewer adds are passed
+    through without the wrapper having to know about them first.
+    """
+    found: dict[str, str] = {}
+    for rel in ("src/config.ts", "src/claude-cli.ts", "experiments/prototypes/swarm/review.ts"):
+        path = home / rel
+        if not path.is_file():
+            continue
+        source = path.read_text(errors="replace")
+        source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+        source = re.sub(r"^\s*//.*$", "", source, flags=re.M)
+        for match in re.finditer(
+            r'(?:env\.RB_CONFIG_|(?:integer|required)\(env,\s*["\']RB_CONFIG_)([A-Z0-9]+(?:_[A-Z0-9]+)*)',
+            source,
+        ):
+            name = match.group(1)
+            found[name.lower()] = f"RB_CONFIG_{name}"
+    return {**FALLBACK_SETTING_ENV, **found}
+
+
+def _hermes_env_value(name: str, file_env: dict[str, str]) -> str:
+    return (os.environ.get(name) or file_env.get(name) or "").strip()
+
+
+def _key_from_spec(spec: object, file_env: dict[str, str]) -> str:
+    if not spec:
+        return ""
+    text = str(spec).strip()
+    match = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", text)
+    if match:
+        return _hermes_env_value(match.group(1), file_env)
+    if re.fullmatch(r"[A-Z][A-Z0-9_]*", text):
+        resolved = _hermes_env_value(text, file_env)
+        if resolved:
+            return resolved
+    return text
+
+
+def _yaml_scalar(value: str) -> str:
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return text
+
+
+def _parse_hermes_config_minimal(text: str) -> dict:
+    """Enough YAML for Hermes' model, providers and fallback_providers blocks.
+
+    Used where PyYAML is absent (for example a Homebrew python3 on PATH).
+    """
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw.startswith((" ", "\t")):
+            match = re.match(r"^([A-Za-z0-9_.-]+):\s*(.*)$", raw)
+            if match:
+                current = match.group(1)
+                sections.setdefault(current, [])
+                continue
+        if current:
+            sections[current].append(raw)
+
+    def scalar_map(lines: list[str], indent: int) -> dict:
+        result: dict[str, str] = {}
+        for line in lines:
+            match = re.match(rf"^\s{{{indent}}}([A-Za-z0-9_.-]+):\s*(.*)$", line)
+            if match:
+                result[match.group(1)] = _yaml_scalar(match.group(2))
+        return result
+
+    cfg: dict = {}
+    model_lines = sections.get("model") or []
+    if model_lines:
+        first_indent = min((len(line) - len(line.lstrip(" ")) for line in model_lines if line.strip()), default=2)
+        cfg["model"] = scalar_map(model_lines, first_indent)
+
+    provider_lines = sections.get("providers") or []
+    providers: dict[str, dict[str, str]] = {}
+    provider_indent = min((len(line) - len(line.lstrip(" ")) for line in provider_lines if line.strip()), default=2)
+    name: str | None = None
+    for line in provider_lines:
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == provider_indent:
+            match = re.match(r"^\s*([\"']?[A-Za-z0-9_.:-]+[\"']?):\s*$", line)
+            if match:
+                name = match.group(1).strip("\"'")
+                providers.setdefault(name, {})
+        elif name is not None and indent > provider_indent:
+            match = re.match(r"^\s*([A-Za-z0-9_.-]+):\s*(.*)$", line)
+            if match:
+                providers[name][match.group(1)] = _yaml_scalar(match.group(2))
+    if providers:
+        cfg["providers"] = providers
+
+    fallback_lines = sections.get("fallback_providers") or []
+    fallbacks: list[dict[str, str]] = []
+    item: dict[str, str] | None = None
+    for line in fallback_lines:
+        stripped = line.strip()
+        if stripped.startswith("- "):
+            item = {}
+            fallbacks.append(item)
+            match = re.match(r"^\s*-\s+([A-Za-z0-9_.-]+):\s*(.*)$", line)
+            if match:
+                item[match.group(1)] = _yaml_scalar(match.group(2))
+        elif item is not None:
+            match = re.match(r"^\s*([A-Za-z0-9_.-]+):\s*(.*)$", line)
+            if match:
+                item[match.group(1)] = _yaml_scalar(match.group(2))
+    if fallbacks:
+        cfg["fallback_providers"] = fallbacks
+    return cfg
+
+
+def hermes_candidates() -> list[dict[str, str]]:
+    """Model endpoints configured for Hermes on this host: its default model, then its fallbacks."""
+    config_path = HERMES_HOME / "config.yaml"
+    if not config_path.is_file():
+        return []
+    text = config_path.read_text(errors="replace")
+    cfg: object = None
+    try:
+        import yaml  # PyYAML when present
+        cfg = yaml.safe_load(text) or {}
+    except Exception:
+        cfg = _parse_hermes_config_minimal(text)
+    if not isinstance(cfg, dict):
+        return []
+    file_env = read_kv_file(HERMES_HOME / ".env")
+    providers = cfg.get("providers") or {}
+    if not isinstance(providers, dict):
+        providers = {}
+
+    def provider_info(name: object) -> dict:
+        entry = providers.get(name) if isinstance(name, str) else None
+        return entry if isinstance(entry, dict) else {}
+
+    entries: list[dict[str, str]] = []
+    model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+    provider = model_cfg.get("provider")
+    info = provider_info(provider)
+    base_url = str(model_cfg.get("base_url") or info.get("base_url") or "").rstrip("/")
+    api_key = _key_from_spec(model_cfg.get("api_key"), file_env) or _key_from_spec(info.get("key_env"), file_env)
+    default_model = str(model_cfg.get("default") or "").strip()
+    if base_url and api_key:
+        entries.append({
+            "provider": str(provider or "hermes"),
+            "model": default_model or SWARM_DEFAULT_MODEL,
+            "base_url": base_url,
+            "api_key": api_key,
+            "source": "hermes model",
+        })
+    fallbacks = cfg.get("fallback_providers") or []
+    if isinstance(fallbacks, list):
+        for item in fallbacks:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("provider") or "hermes"
+            info = provider_info(name)
+            base_url = str(item.get("base_url") or info.get("base_url") or "").rstrip("/")
+            api_key = (
+                _key_from_spec(item.get("key_env"), file_env)
+                or _key_from_spec(info.get("key_env"), file_env)
+                or _key_from_spec(item.get("api_key"), file_env)
+            )
+            model = str(item.get("model") or default_model or SWARM_DEFAULT_MODEL).strip()
+            if base_url and api_key:
+                entries.append({
+                    "provider": str(name),
+                    "model": model,
+                    "base_url": base_url,
+                    "api_key": api_key,
+                    "source": "hermes fallback_provider",
+                })
+    return entries
+
+
+def explicit_endpoint(prefix: str, model_override: str | None) -> dict[str, str] | None:
+    """A model API configured directly for rev-engine, in the shell or ~/.config/rev-engine/env."""
+    file_env = read_kv_file(CONFIG_HOME / "env")
+    base_url = (os.environ.get(f"RB_{prefix}_BASE_URL") or file_env.get(f"RB_{prefix}_BASE_URL") or "").rstrip("/")
+    api_key = (os.environ.get(f"{prefix}_API_KEY") or file_env.get(f"{prefix}_API_KEY") or "").strip()
+    if not base_url or not api_key:
+        return None
+    model = (
+        model_override
+        or os.environ.get("REV_ENGINE_SWARM_MODEL")
+        or file_env.get("REV_ENGINE_SWARM_MODEL")
+        or ("openai/gpt-6-luna" if "openrouter.ai" in base_url else SWARM_DEFAULT_MODEL)
+    )
+    return {
+        "provider": "config",
+        "model": model.strip(),
+        "base_url": base_url,
+        "api_key": api_key,
+        "source": f"{prefix} endpoint in rev-engine config",
+    }
+
+
+def resolve_api_candidates(model_override: str | None = None, *, prefer_cheap: bool = False) -> list[dict[str, str]]:
+    """Ordered OpenAI-compatible endpoints: explicit rev-engine config, Hermes models, then OpenRouter."""
+    candidates: list[dict[str, str]] = []
+    explicit = explicit_endpoint("MODEL", model_override)
+    if explicit:
+        candidates.append(explicit)
+    for entry in hermes_candidates():
+        candidate = dict(entry)
+        if model_override and candidate.get("source") == "hermes model":
+            candidate["model"] = model_override
+        candidates.append(candidate)
+    openrouter_key = (
+        os.environ.get("OPENROUTER_API_KEY")
+        or read_kv_file(HERMES_HOME / ".env").get("OPENROUTER_API_KEY")
+        or read_kv_file(CONFIG_HOME / "env").get("OPENROUTER_API_KEY")
+    )
+    if openrouter_key:
+        model = model_override or ("deepseek/deepseek-v4.1-flash" if prefer_cheap else "openai/gpt-6-luna")
+        candidates.append({
+            "provider": "openrouter",
+            "model": model,
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": openrouter_key,
+            "source": "openrouter key",
+        })
+    seen: set[tuple[str, str, str]] = set()
+    unique: list[dict[str, str]] = []
+    for candidate in candidates:
+        key = (candidate["base_url"], candidate["model"], candidate["provider"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(candidate)
+    return unique
+
+
+def resolve_api_endpoint(model_override: str | None = None) -> dict[str, str] | None:
+    candidates = resolve_api_candidates(model_override)
+    return candidates[0] if candidates else None
+
+
 def build_env(run: Path, *, nwo: str, number: int, base: str, head: str, repo: Path, settings: dict[str, str],
-              setup_token: bool = False) -> dict[str, str]:
+              setup_token: bool = False, setting_env: dict[str, str] | None = None) -> dict[str, str]:
+    names = setting_env or available_settings(engine_home())
+    # Exported endpoint settings and RB_CONFIG_* settings survive the RB_* scrub.
+    passthrough = {
+        key: value
+        for key, value in os.environ.items()
+        if key in ENDPOINT_ENV_NAMES or (key.startswith("RB_CONFIG_") and key.removeprefix("RB_CONFIG_").lower() in names)
+    }
     env = {key: value for key, value in os.environ.items() if not key.startswith("RB_")}
     env.update(local_credentials(setup_token))
+    env.update(passthrough)
     env.update(claude_credentials(setup_token))
     if not setup_token:
         # A token exported into this shell would override the CLI login, which
@@ -330,8 +622,14 @@ def build_env(run: Path, *, nwo: str, number: int, base: str, head: str, repo: P
         }
     )
     for name, value in settings.items():
-        if value is not None and value != "":
-            env[SETTING_ENV[name]] = str(value)
+        var = names.get(name) or FALLBACK_SETTING_ENV.get(name)
+        if var and value is not None and value != "":
+            env[var] = str(value)
+    if settings.get("engine") == "api":
+        endpoint = resolve_api_endpoint(settings.get("model") or None)
+        if endpoint:
+            env["RB_MODEL_BASE_URL"] = endpoint["base_url"]
+            env["MODEL_API_KEY"] = endpoint["api_key"]
     return env
 
 
@@ -348,13 +646,54 @@ def engine_home() -> Path:
     return home
 
 
+def node_bin() -> str:
+    """A Node >= 24 binary: PATH first, then nvm, Hermes' bundled node, and Homebrew."""
+    global _NODE_BIN
+    if _NODE_BIN:
+        return _NODE_BIN
+    candidates: list[Path] = []
+    which = shutil.which("node")
+    if which:
+        candidates.append(Path(which))
+    home = Path.home()
+    for pattern in (
+        home.glob(".nvm/versions/node/*/bin/node"),
+        home.glob(".hermes/tools/node-*/bin/node"),
+    ):
+        candidates.extend(sorted(pattern, reverse=True))
+    candidates.extend([
+        Path("/opt/homebrew/bin/node"),
+        Path("/usr/local/bin/node"),
+        home / ".hermes" / "node" / "bin" / "node",
+    ])
+    fallback: str | None = None
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        if fallback is None:
+            fallback = str(candidate)
+        try:
+            probe = subprocess.run([str(candidate), "-v"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        match = re.match(r"v(\d+)", probe.stdout.strip())
+        if probe.returncode == 0 and match and int(match.group(1)) >= 24:
+            _NODE_BIN = str(candidate)
+            return _NODE_BIN
+    _NODE_BIN = fallback or "node"
+    return _NODE_BIN
+
+
+_NODE_BIN: str | None = None
+
+
 def run_reviewer(home: Path, env: dict[str, str], run: Path, quiet: bool, log_name: str = "reviewer.log") -> int:
     log_path = run / "logs" / log_name
     note(f"reviewing with the rev-engine in {home}")
     note(f"run directory {run}")
     with log_path.open("w") as log:
         process = subprocess.Popen(
-            ["node", str(home / "src" / "main.ts")],
+            [node_bin(), str(home / "src" / "main.ts")],
             cwd=home,
             env=env,
             stdout=subprocess.PIPE,
@@ -417,9 +756,12 @@ def render(run: Path, meta: dict, json_mode: bool) -> tuple[int, int]:
     head = f"{len(rows)} finding(s)"
     if rows:
         head += " — " + ", ".join(f"{counts[name]} {tense[name]}" for name in SEVERITIES if counts[name])
+    engine_label = meta['engine']
+    if meta.get('swarm_fallback') and meta.get('swarm_fallback', {}).get('status') == 'ok':
+        engine_label += f" {meta.get('model')} (claude exhausted)"
     say()
     say(f"  {meta['repo']}{'#' + str(meta['pr']) if meta.get('pr') else ''}  "
-        f"{meta['head'][:10]} vs {meta['base'][:10]}  ({meta['mode']}, {meta['engine']})")
+        f"{meta['head'][:10]} vs {meta['base'][:10]}  ({meta['mode']}, {engine_label})")
     say(f"  {head}   {meta['seconds']:.0f}s")
     if rows:
         say()
@@ -559,7 +901,7 @@ def collect_prior(args, run: Path, nwo: str, number: int) -> None:
     home = engine_home()
     env = dict(os.environ, GITHUB_TOKEN=token, RB_NWO=nwo, RB_PR_NUMBER=str(number),
                PRIOR_PATH=str(run / "pr" / "prior.json"))
-    result = subprocess.run(["node", str(home / "action" / "collect.ts")], cwd=home, env=env,
+    result = subprocess.run([node_bin(), str(home / "action" / "collect.ts")], cwd=home, env=env,
                             capture_output=True, text=True)
     if result.returncode != 0:
         note("could not collect earlier review decisions; reviewing without them")
@@ -584,6 +926,44 @@ def attempt_env(base: dict[str, str], source: str) -> dict[str, str]:
     return env
 
 
+def swarm_fallback_enabled(args) -> bool:
+    mode = getattr(args, "swarm_fallback", None) or os.environ.get("REV_ENGINE_SWARM_FALLBACK") or "auto"
+    return str(mode).strip().lower() != "off"
+
+
+def swarm_model_override(args) -> str | None:
+    return (
+        getattr(args, "swarm_model", None)
+        or os.environ.get("REV_ENGINE_SWARM_MODEL")
+        or read_kv_file(CONFIG_HOME / "env").get("REV_ENGINE_SWARM_MODEL")
+        or None
+    )
+
+
+def build_swarm_env(base: dict[str, str], settings: dict[str, str], endpoint: dict[str, str], home: Path) -> dict[str, str]:
+    """The api-engine swarm environment for the cheap model that takes over from claude."""
+    env = dict(base)
+    for key in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "RB_CONFIG_FALLBACK", "RB_CONFIG_NAIVE",
+                "RB_CONFIG_EFFORT", "RB_CONFIG_VERIFIER_EFFORT"):
+        env.pop(key, None)
+    for key in [name for name in env if name.startswith("RB_FALLBACK_")]:
+        env.pop(key, None)
+    names = available_settings(home)
+    model = endpoint["model"]
+    env[names.get("engine", "RB_CONFIG_ENGINE")] = "api"
+    env[names.get("swarm", "RB_CONFIG_SWARM")] = "on"
+    env[names.get("model", "RB_CONFIG_MODEL")] = model
+    # Claude model names (opus etc.) are not valid on the cheap endpoint.
+    for setting in ("verifier", "follow_up", "fit", "fixes", "merge_verdict"):
+        var = names.get(setting)
+        if var and env.get(var):
+            env[var] = model
+    env[names.get("verifier", "RB_CONFIG_VERIFIER")] = model
+    env["RB_MODEL_BASE_URL"] = endpoint["base_url"]
+    env["MODEL_API_KEY"] = endpoint["api_key"]
+    return env
+
+
 def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mode: str,
            repo: Path, base: str, head: str, number: int, pr_json: dict,
            sources: list[str] | None = None) -> int:
@@ -592,19 +972,35 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
         say(f"  run directory {run}")
         say(f"  repo    {env['RB_REPO']}\n  base    {env['RB_BASE']}\n  head    {env['RB_HEAD']}"
             f"\n  diff    {env['RB_DIFF']} ({len((run / 'pr' / 'diff.patch').read_text().splitlines())} lines)")
-        plan = " then ".join(AUTH_LABELS[source] for source in (sources or ["installed-login"]))
-        falls_back = " (falls back only on a credential failure)" if len(sources or []) > 1 else ""
-        say(f"  auth    {plan}{falls_back}")
+        if settings.get("engine") == "api":
+            say("  auth    api endpoint (no claude credential used)")
+        else:
+            plan = " then ".join(AUTH_LABELS[source] for source in (sources or ["installed-login"]))
+            falls_back = " (falls back only on a credential failure)" if len(sources or []) > 1 else ""
+            say(f"  auth    {plan}{falls_back}")
+        if env.get("RB_MODEL_BASE_URL"):
+            say(f"  model api {env['RB_MODEL_BASE_URL']} (key present)")
+        if settings.get("engine") == "claude-code" and swarm_fallback_enabled(args):
+            candidates = resolve_api_candidates(swarm_model_override(args), prefer_cheap=True)
+            if candidates:
+                model = candidates[0]["model"]
+                provider = candidates[0]["provider"]
+                say(f"  fallback when claude is exhausted: swarm on {model} via {provider}"
+                    + (f" ({len(candidates)} candidate(s))" if len(candidates) > 1 else ""))
+            else:
+                say("  fallback when claude is exhausted: no cheap model endpoint found")
         for key in sorted(k for k in env if k.startswith("RB_CONFIG_")):
             say(f"  {key}={env[key]}")
         if (run / "pr" / "prior.json").is_file():
             decided = len((load_json(run / "pr" / "prior.json") or {}).get("findings", []))
             say(f"  prior   {decided} earlier finding(s) carried in")
         return 0
-    attempts = [(source, attempt_env(env, source)) for source in (sources or ["installed-login"])]
+    if settings.get("engine") == "api":
+        attempts = [("api", dict(env))]
+    else:
+        attempts = [(source, attempt_env(env, source)) for source in (sources or ["installed-login"])]
     results: list[dict] = []
     code = 1
-    seconds = 0.0
     for index, (source, source_env) in enumerate(attempts):
         log_name = "reviewer.log" if index == 0 else f"reviewer-{source}.log"
         started = time.time()
@@ -621,23 +1017,83 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
             note(f"the {AUTH_LABELS[source]} failed on credentials; retrying with the {AUTH_LABELS[following[0][0]]}")
             continue
         break
+
+    # Claude exhausted both credentials: take over with the swarm on a cheap model.
+    swarm_used: dict[str, str] | None = None
+    swarm_env_used: dict[str, str] | None = None
+    swarm_failure: str | None = None
+    last = results[-1] if results else None
+    if (
+        code != 0
+        and settings.get("engine") == "claude-code"
+        and swarm_fallback_enabled(args)
+        and last is not None
+        and credential_failure(Path(last["log"]))
+    ):
+        candidates = resolve_api_candidates(swarm_model_override(args), prefer_cheap=True)
+        if not candidates:
+            swarm_failure = "no cheap model endpoint found for the swarm fallback"
+            note(f"claude is exhausted, but {swarm_failure}")
+        else:
+            note(f"claude is exhausted; switching to the swarm on {candidates[0]['model']} via {candidates[0]['provider']}")
+            for candidate_index, endpoint in enumerate(candidates[:4]):
+                provider_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", endpoint["provider"]).strip("-") or "provider"
+                log_name = "reviewer-swarm.log" if candidate_index == 0 else f"reviewer-swarm-{provider_slug}.log"
+                swarm_env = build_swarm_env(env, settings, endpoint, home)
+                started = time.time()
+                swarm_code = run_reviewer(home, swarm_env, run, args.quiet, log_name=log_name)
+                swarm_seconds = time.time() - started
+                results.append({
+                    "source": "swarm",
+                    "provider": endpoint["provider"],
+                    "model": endpoint["model"],
+                    "base_url": endpoint["base_url"],
+                    "exit": swarm_code,
+                    "seconds": round(swarm_seconds, 1),
+                    "log": str(run / "logs" / log_name),
+                })
+                if swarm_code == 0:
+                    code = 0
+                    swarm_used = endpoint
+                    swarm_env_used = swarm_env
+                    note(f"the review came from the swarm on {endpoint['model']} via {endpoint['provider']}")
+                    break
+                code = swarm_code
+                note(f"swarm fallback with {endpoint['model']} via {endpoint['provider']} failed")
+            if swarm_used is None:
+                swarm_failure = "every cheap-model swarm fallback attempt failed"
+
+    total_seconds = round(sum(row["seconds"] for row in results), 1)
+    swarm_rows = [row for row in results if row["source"] == "swarm"]
     meta = {
         "mode": mode,
         "repo": nwo_of(repo),
         "pr": number if mode == "pr" else None,
         "base": base,
         "head": head,
-        "engine": settings.get("engine"),
-        "model": settings.get("model"),
-        "seconds": seconds,
+        "engine": "api-swarm" if swarm_used else settings.get("engine"),
+        "model": swarm_used["model"] if swarm_used else settings.get("model"),
+        "requested": {"engine": settings.get("engine"), "model": settings.get("model")},
+        "seconds": total_seconds,
         "run_dir": str(run),
         "exit": code,
-        "auth": results[-1]["source"],
+        "auth": results[-1]["source"] if results else "installed-login",
         "attempts": results,
     }
-    (run / "run.json").write_text(json.dumps({"meta": meta, "settings": settings,
-                                              "env": {k: v for k, v in env.items() if k.startswith("RB_")}},
-                                             indent=2) + "\n")
+    if swarm_rows:
+        meta["swarm_fallback"] = {
+            "reason": "claude credentials exhausted",
+            "status": "ok" if swarm_used else "failed",
+            "provider": swarm_used["provider"] if swarm_used else None,
+            "model": swarm_used["model"] if swarm_used else None,
+            "base_url": swarm_used["base_url"] if swarm_used else None,
+            "attempts": len(swarm_rows),
+            "error": None if swarm_used else swarm_failure,
+        }
+    record = {"meta": meta, "settings": settings, "env": {k: v for k, v in env.items() if k.startswith("RB_")}}
+    if swarm_env_used:
+        record["swarm_env"] = {k: v for k, v in swarm_env_used.items() if k.startswith("RB_")}
+    (run / "run.json").write_text(json.dumps(record, indent=2) + "\n")
     shown, high = render(run, meta, args.json)
 
     if code != 0:
@@ -670,13 +1126,13 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
 def do_doctor(args) -> int:
     ok = True
     say("rev-engine doctor")
-    node = shutil.which("node")
-    if node:
-        version = sh(["node", "-v"], check=False).stdout.strip()
+    node = node_bin()
+    if Path(node).exists() or shutil.which(node):
+        version = sh([node, "-v"], check=False).stdout.strip()
         major = int(re.match(r"v(\d+)", version).group(1)) if re.match(r"v(\d+)", version) else 0
         good = major >= 24
         ok &= good
-        say(f"  node      {version} {'ok' if good else 'need >= 24'}")
+        say(f"  node      {version} {'ok' if good else 'need >= 24'} ({node})")
     else:
         ok = False
         say("  node      missing (need >= 24)")
@@ -720,10 +1176,20 @@ def do_doctor(args) -> int:
     else:
         ok = False
         say("  claude    missing (needed for --engine claude-code)")
-    if os.environ.get("OPENROUTER_API_KEY"):
-        say("  openrouter key present (needed for --engine api)")
-    else:
-        say("  openrouter key absent (only --engine api needs it)")
+    try:
+        api_endpoint = resolve_api_endpoint(None)
+        if api_endpoint:
+            say(f"  model api {api_endpoint['base_url']} — {api_endpoint['model']} via {api_endpoint['provider']} (key present)")
+        else:
+            say("  model api absent (set RB_MODEL_BASE_URL and MODEL_API_KEY, or configure Hermes' model)")
+        candidates = resolve_api_candidates(None, prefer_cheap=True)
+        if candidates:
+            first = candidates[0]
+            say(f"  swarm     {len(candidates)} cheap-model candidate(s) for claude exhaustion; first {first['model']} via {first['provider']}")
+        else:
+            say("  swarm     no cheap-model endpoint for the claude-exhausted fallback")
+    except Exception as error:
+        say(f"  api       could not resolve model endpoints: {error}")
     say(f"  gh        {'present' if shutil.which('gh') else 'missing (pr mode needs it)'}")
     say(f"  cache     {CACHE_HOME}")
     return 0 if ok else 1
@@ -738,18 +1204,35 @@ def add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--repo", default=".", help="repository to review (default: .)")
     parser.add_argument("--base", help="base branch or ref (default: origin/HEAD, then main/master)")
     parser.add_argument("--engine", choices=["auto", "claude-code", "api"], default="auto",
-                        help="claude-code uses the local Claude Code login; api needs OPENROUTER_API_KEY")
+                        help="claude-code uses the local Claude Code login; api calls any OpenAI-compatible "
+                             "endpoint from rev-engine's config or Hermes' configured models")
     parser.add_argument("--model", help="reviewer model (comma-separated for several seats)")
     parser.add_argument("--verifier", help="verification model (default: the reviewer model)")
     parser.add_argument("--verify", choices=["lenient", "strict", "off"], default="lenient")
+    parser.add_argument("--recheck", choices=["off", "high", "medium", "low"],
+                        help="recheck rejected findings at or above this severity (default off)")
     parser.add_argument("--second-look", choices=["on", "off", "sweep", "sweep-low", "small"], default="on")
+    parser.add_argument("--tests", choices=["thorough", "focused"],
+                        help="how much the reviewer asks for missing tests (default thorough)")
     parser.add_argument("--mode", choices=["human", "agent"], default="human")
     parser.add_argument("--min-severity", choices=["high", "medium", "low"], default="low")
     parser.add_argument("--max-findings", type=int)
     parser.add_argument("--time-budget", type=int, default=780, help="seconds (default 780)")
     parser.add_argument("--max-turns", type=int)
     parser.add_argument("--effort", help="reasoning effort, for models that accept one")
+    parser.add_argument("--verifier-effort", help="reasoning effort for the verification pass")
     parser.add_argument("--fit", default="off", help="'on' to also judge whether the change belongs; or a model name")
+    parser.add_argument("--follow-up", help="model that reviews again after the seats, told what they found")
+    parser.add_argument("--fixes", help="model that writes fixes for small final findings")
+    parser.add_argument("--merge-verdict", help="model that judges whether the change can merge")
+    parser.add_argument("--retry-empty", choices=["on", "off"],
+                        help="review again when every seat proposed nothing (default on)")
+    parser.add_argument("--swarm", action="store_true",
+                        help="run the swarm prototype with cheap models (implies --engine api when --engine is auto)")
+    parser.add_argument("--swarm-fallback", choices=["auto", "off"], default=None,
+                        help="when claude is exhausted, run a swarm on a cheap Hermes model (default auto)")
+    parser.add_argument("--swarm-model", help="cheap model for the claude-exhausted swarm fallback "
+                                              "(default: Hermes' default model)")
     parser.add_argument("--prior", default="auto",
                         help="pr mode: 'auto' collect earlier decisions, 'off', or a prior.json path")
     parser.add_argument("--pr-number", type=int, default=1,
@@ -771,14 +1254,14 @@ def add_common(parser: argparse.ArgumentParser) -> None:
 
 
 def settings_from(args) -> dict[str, str]:
+    home = engine_home()
+    names = available_settings(home)
     engine = args.engine
     if engine == "auto":
-        engine = "claude-code" if shutil.which("claude") else "api"
-    if engine == "api" and not os.environ.get("OPENROUTER_API_KEY"):
-        raise Fail("--engine api needs OPENROUTER_API_KEY in the environment")
+        engine = "api" if args.swarm else ("claude-code" if shutil.which("claude") else "api")
     settings = {
         "engine": engine,
-        "model": args.model or ("opus" if engine == "claude-code" else "openai/gpt-6-luna"),
+        "model": args.model or (args.swarm_model if args.swarm else None),
         "verifier": args.verifier,
         "verify": args.verify,
         "second_look": args.second_look,
@@ -787,19 +1270,56 @@ def settings_from(args) -> dict[str, str]:
         "time_budget": args.time_budget,
         "effort": args.effort,
     }
+    for key, value in (
+        ("recheck", args.recheck),
+        ("tests", args.tests),
+        ("retry_empty", args.retry_empty),
+        ("follow_up", args.follow_up),
+        ("fixes", args.fixes),
+        ("merge_verdict", args.merge_verdict),
+        ("verifier_effort", args.verifier_effort),
+    ):
+        if value is not None:
+            settings[key] = value
     if args.max_findings:
         settings["max_findings"] = args.max_findings
     if args.max_turns:
         settings["max_turns"] = args.max_turns
-    if args.fit and args.fit != "off":
-        settings["fit"] = args.model or "opus"
+    if args.swarm:
+        settings["swarm"] = "on"
     for item in args.set:
         if "=" not in item:
             raise Fail(f"--set wants KEY=VALUE, got {item}")
         key, value = item.split("=", 1)
-        if key not in SETTING_ENV:
-            raise Fail(f"unknown setting {key}; known: {', '.join(sorted(SETTING_ENV))}")
+        key = key.strip().lower().removeprefix("rb_config_")
+        if key not in names:
+            raise Fail(f"unknown setting {key}; known: {', '.join(sorted(names))}")
         settings[key] = value
+    if settings.get("swarm") == "on" and settings["engine"] == "claude-code":
+        raise Fail("RB_CONFIG_ENGINE=claude-code does not support the swarm; pass --engine api")
+    if settings["engine"] == "claude-code":
+        if not settings.get("model"):
+            settings["model"] = "opus"
+    else:
+        endpoint = resolve_api_endpoint(settings.get("model") or None)
+        if not endpoint:
+            raise Fail(
+                "--engine api needs a model API: set RB_MODEL_BASE_URL and MODEL_API_KEY in the environment "
+                "or ~/.config/rev-engine/env, or configure a model in ~/.hermes/config.yaml"
+            )
+        if not settings.get("model"):
+            settings["model"] = endpoint["model"]
+    fit = args.fit if args.fit and args.fit != "off" else None
+    if fit:
+        settings["fit"] = settings["model"] if fit == "on" else fit
+    for key in ("fit", "follow_up", "fixes", "merge_verdict"):
+        if settings.get(key) == "on":
+            settings[key] = settings["model"]
+        if settings.get(key) == "off":
+            settings.pop(key, None)
+    for key in ("model", "verifier", "effort", "verifier_effort", "follow_up", "fixes", "merge_verdict"):
+        if key in settings and settings[key] in ("", None):
+            settings[key] = None
     return settings
 
 

@@ -6,25 +6,25 @@ or a pull request, as a third review pass beside Steward and CodeRabbit.
 RevEngine ships as a ReviewBench agent container: it reads a pull request from a
 fixed mount layout (`/work/repo`, `/work/pr`, `/work/out`) and writes a findings
 file. This wrapper reproduces that contract on the local filesystem, so the
-reviewer runs as a plain Node program — no Docker image, no GitHub Action, no
-`OPENROUTER_API_KEY` if you use the Claude Code engine.
+reviewer runs as a plain Node program — no Docker image, no GitHub Action.
 
 ## Install
 
 ```sh
 git clone https://github.com/keithah/rev-engine-cli.git ~/work/rev-engine-cli
-git clone -b claude-code-engine https://github.com/clementperon/rev-engine.git ~/work/rev-engine
+git clone https://github.com/laude-institute/rev-engine.git ~/work/rev-engine
 ln -sf ~/work/rev-engine-cli/bin/rev-engine ~/.local/bin/rev-engine
 rev-engine doctor
 ```
 
-Tested against `clementperon/rev-engine` at `b50f968` (branch `claude-code-engine`,
-an unmerged third-party fork that adds the `claude-code` engine). With
-`--engine api` the upstream `laude-institute/rev-engine` `main` works instead.
+Tested against upstream `laude-institute/rev-engine` `main` at `d0302b8` (the
+`claude-code` engine and the swarm prototype are both upstream now). The wrapper
+reads the supported `RB_CONFIG_*` settings from the checkout's own source, so
+new upstream settings can be passed with `--set` before the wrapper learns them.
 
 `doctor` checks Node >= 24, the engine checkout, the `claude` CLI and its login,
-`gh`, and whether an OpenRouter key is present. Override locations with
-`REV_ENGINE_HOME` and `REV_ENGINE_CACHE`.
+`gh`, and the model API used for `--engine api` and the cheap-model fallback.
+Override locations with `REV_ENGINE_HOME`, `REV_ENGINE_CACHE` and `HERMES_HOME`.
 
 ### Credentials
 
@@ -49,11 +49,34 @@ attempt gets its own log (`logs/reviewer.log`, then
 `logs/reviewer-installed-login.log`) and is recorded under `meta.attempts` in
 `run.json` with its source, exit code and duration.
 
-Other variables for the reviewer — an `OPENROUTER_API_KEY` for `--engine api`,
-say — go in `~/.config/rev-engine/env` as `KEY=VALUE` lines, and never override a
-name already set in the environment. `CLAUDE_CODE_OAUTH_TOKEN` is removed from the
-reviewer's environment, so neither a shell export nor a stale line in that file can
-override the credential the plan chose.
+### When Claude is exhausted: swarm on a cheap model
+
+When both Claude credentials fail on quota or auth — a weekly or 5-hour limit,
+`out of usage credits`, an expired token, or a signed-out login — the wrapper
+takes over with RevEngine's swarm prototype (`RB_CONFIG_SWARM=on`) on a cheap
+OpenAI-compatible model. By default that is Hermes' configured model: it reads
+`~/.hermes/config.yaml` and `~/.hermes/.env` and tries the default model first
+(here `deepseek/deepseek-v4.1-flash` via Vercel AI Gateway), then Hermes'
+`fallback_providers` in order. A non-quota failure (spent time budget, no
+submission on a real error) is still reported and not retried.
+
+The swarm uses `RB_CONFIG_ENGINE=api` with the same checkout, so the review
+still goes through the updated engine; the fallback is recorded in
+`run.json` under `meta.swarm_fallback` and as an attempt with
+`source: "swarm"`, plus its own `logs/reviewer-swarm.log`. `meta.engine` becomes
+`api-swarm` and `meta.model` names the cheap model when it produced the review.
+
+- Disable with `--swarm-fallback off` or `REV_ENGINE_SWARM_FALLBACK=off`.
+- Pick another cheap model with `--swarm-model <model>` or `REV_ENGINE_SWARM_MODEL`.
+- Configure an endpoint without Hermes with `RB_MODEL_BASE_URL` and
+  `MODEL_API_KEY` in the environment or `~/.config/rev-engine/env`.
+
+Other variables for the reviewer — model API settings, keys — go in
+`~/.config/rev-engine/env` as `KEY=VALUE` lines, and never override a name
+already set in the environment. `CLAUDE_CODE_OAUTH_TOKEN` is removed from the
+reviewer's environment, so neither a shell export nor a stale line in that file
+can override the credential the plan chose. Exported endpoint settings
+(`RB_MODEL_*`, `RB_FALLBACK_*`) pass through.
 
 RevEngine itself is Apache-2.0, copyright Laude Institute. This repository is
 only the local runner; it contains none of their code.
@@ -72,6 +95,12 @@ rev-engine branch --json --fail-on high
 
 # show the inputs and settings without spending a review
 rev-engine pr 147 --dry-run
+
+# run the cheap swarm directly on Hermes' default model
+rev-engine branch --repo . --engine api --swarm
+
+# keep the claude login but answer with the swarm when it is exhausted
+rev-engine branch --repo . --swarm-fallback auto --swarm-model deepseek/deepseek-v4.1-flash
 ```
 
 Exit codes: `0` review produced, `1` reviewer failed, `2` usage or setup error,
@@ -92,20 +121,33 @@ as the base version and the diff is the same three-dot diff the PR page shows.
 | Flag | Container setting | Default |
 |---|---|---|
 | `--engine` | `RB_CONFIG_ENGINE` | `auto`: `claude-code` if `claude` is installed, else `api` |
-| `--model` | `RB_CONFIG_MODEL` | `opus` (claude-code) / `openai/gpt-6-luna` (api) |
+| `--model` | `RB_CONFIG_MODEL` | `opus` (claude-code) / Hermes' default model (api) |
 | `--verifier` | `RB_CONFIG_VERIFIER` | the reviewer model |
 | `--verify` | `RB_CONFIG_VERIFY` | `lenient` |
+| `--recheck` | `RB_CONFIG_RECHECK` | off |
 | `--second-look` | `RB_CONFIG_SECOND_LOOK` | `on` |
+| `--tests` | `RB_CONFIG_TESTS` | `thorough` |
 | `--mode` | `RB_CONFIG_MODE` | `human` |
 | `--min-severity` | `RB_CONFIG_MIN_SEVERITY` | `low` |
 | `--max-findings` | `RB_CONFIG_MAX_FINDINGS` | 25 human / 80 agent |
 | `--time-budget` | `RB_CONFIG_TIME_BUDGET` | 780s |
 | `--max-turns` | `RB_CONFIG_MAX_TURNS` | 40 |
 | `--effort` | `RB_CONFIG_EFFORT` | provider default |
+| `--verifier-effort` | `RB_CONFIG_VERIFIER_EFFORT` | review effort |
 | `--fit` | `RB_CONFIG_FIT` | off |
+| `--follow-up` | `RB_CONFIG_FOLLOW_UP` | off |
+| `--fixes` | `RB_CONFIG_FIXES` | off |
+| `--merge-verdict` | `RB_CONFIG_MERGE_VERDICT` | off |
+| `--retry-empty` | `RB_CONFIG_RETRY_EMPTY` | `on` |
+| `--swarm` | `RB_CONFIG_SWARM` | off (implies `--engine api` with `--engine auto`) |
 | `--set KEY=VALUE` | `RB_CONFIG_<KEY>` | — |
 
-Two flags are not container settings: `--setup-token` drives `claude` with only the
+`--set` accepts any `RB_CONFIG_*` setting the engine checkout reads (including
+the swarm's own `swarm_*` settings); unknown keys are refused.
+`--swarm-fallback auto|off` (default auto) and `--swarm-model <model>` control
+the claude-exhausted fallback without being container settings.
+
+Two other flags are not container settings: `--setup-token` drives `claude` with only the
 saved setup token, and `--login-only` with only the installed CLI's login. The
 default tries the token, then falls back on a credential failure. See
 [Credentials](#credentials).
@@ -114,7 +156,10 @@ default tries the token, then falls back on a credential failure. See
 Claude Code login, serving the reviewer's read-only tools back over a loopback
 MCP server. It has no API key and reports cost at API prices in the log, and it
 takes its credential from the plan described under [Credentials](#credentials).
-`--engine api` calls OpenRouter and needs `OPENROUTER_API_KEY`.
+If its credentials are exhausted, the wrapper runs the swarm on the cheap model
+described above. `--engine api` calls any OpenAI-compatible endpoint — Hermes'
+configured model by default, or the explicit `RB_MODEL_BASE_URL`/`MODEL_API_KEY`
+settings.
 
 ## Three passes
 
@@ -143,7 +188,9 @@ verdict, what the reviewer read, and the reviewer's log are kept per run under
   consulted. Pass `--prior path/to/prior.json` to supply decisions by hand, or
   `--prior off` to skip collection.
 - **Nothing is posted to GitHub.** Use the Action for that.
-- **`claude-code` drops the swarm and naive modes**, by design in this branch.
+- **`claude-code` does not run the swarm itself**, by design upstream; the
+  wrapper's claude-exhausted fallback runs the swarm through the api engine.
+  `--swarm` therefore needs `--engine api` (or `--engine auto`).
 - **No benchmark scoring.** `scripts/score.sh`, `replay.ts` and `coverage.ts` need
   a ReviewBench clone and are unchanged here.
 - **`branch` mode needs a clean tree**, because the reviewer reads the working
