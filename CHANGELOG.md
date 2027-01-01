@@ -22,3 +22,10 @@
 - Added optional integration tests for the pinned engine with local chat
   fixtures and a disposable Git branch. Preserved provider breakdowns and
   allowance usage for single attempts, plus request latency in the combined CSV.
+- Removed duplicate swarm credentials from Claude and API environments,
+  including aliases from private settings.
+- Kept provider usage from failed preflights and preserved measured totals
+  across login failures that made no calls. Legacy cache reports now leave
+  ambiguous counts unknown and show zero misses for fully cached input.
+- Applied `--full-review` before checking incremental prerequisites and
+  recognized swarm settings from the environment and private config.

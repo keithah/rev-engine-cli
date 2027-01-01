@@ -35,7 +35,8 @@ if scenario.startswith("exhausted-"):
     scenario = "exhausted" if env["RB_CONFIG_ENGINE"] == "claude-code" else scenario.removeprefix("exhausted-")
 ids = [item["model"] for item in json.loads(env.get("REV_ENGINE_API_FALLBACKS", "[]"))]
 api_fields = ("REV_ENGINE_API_FALLBACKS", "MODEL_API_KEY", "RB_MODEL_BASE_URL",
-              "RB_MODEL_EXTRA_BODY", "OPENROUTER_API_KEY", "CUSTOM_ACCESS")
+              "RB_MODEL_EXTRA_BODY", "OPENROUTER_API_KEY", "CUSTOM_ACCESS",
+              "RB_API_KEY", "RB_MODEL_ALIAS", "RB_CONFIG_EFFORT")
 with open(env["CALLS"], "a") as f:
     f.write(json.dumps({"alternatives": ids, "engine": env["RB_CONFIG_ENGINE"],
                         "model": env["RB_CONFIG_MODEL"], "verifier": env.get("RB_CONFIG_VERIFIER"),
@@ -60,6 +61,8 @@ if scenario == "fallback":
     print(env["MODEL_API_KEY"], env["RB_MODEL_BASE_URL"], env.get("RB_MODEL_EXTRA_BODY"), file=sys.stderr)
 findings = [{"title": "test", "severity": "high", "confirmed": True, "file": "file", "start_line": 1}] if failed or scenario == "finding" else []
 usage = {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+if scenario == "legacy" and "LEGACY_HITS" in env:
+    usage["cached_tokens"] = int(env["LEGACY_HITS"])
 Path(env["RB_OUT"]).write_text(json.dumps({"findings": findings, "usage": usage}))
 if scenario != "missing":
     Path(env["RB_DETAILS_OUT"]).write_text(json.dumps({"findings": findings}))
@@ -170,6 +173,21 @@ class WrapperTests(unittest.TestCase):
         self.invoke("--swarm", "--incremental", "--scheduler-dir", str(insecure), expect=2)
         self.assertFalse(self.calls.exists())
 
+    def test_full_review_overrides_configured_reuse_before_validation(self):
+        (self.config / "env").write_text("RB_CONFIG_INCREMENTAL=on\nRB_CONFIG_SWARM=on\n")
+        for args, reuse in [((), "on"), (("--full-review",), "off")]:
+            with self.subTest(args=args):
+                meta = json.loads(self.invoke("--engine", "api", "--json", *args).stdout)["meta"]
+                env = json.loads((Path(meta["run_dir"]) / "run.json").read_text())["env"]
+                self.assertEqual(env["RB_CONFIG_SWARM"], "on")
+                self.assertEqual(env["RB_CONFIG_INCREMENTAL"], reuse)
+                self.assertEqual(env["RB_CONFIG_PROFILE"], "balanced")
+        self.env["RB_CONFIG_SWARM"] = "off"
+        self.invoke("--engine", "api", expect=2)
+        self.invoke("--engine", "api", "--full-review")
+        self.invoke("--engine", "api", "--swarm", "--incremental", "--full-review")
+        self.assertEqual(self.records()[-1]["profile"], "balanced")
+
     def test_upstream_compatible_and_feature_detection(self):
         (self.engine / "src/main.ts").write_text("old engine")
         self.invoke("--swarm", "--profile", "balanced", expect=2)
@@ -227,6 +245,34 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(report["summary"]["actualUsd"], 0.04)
         self.assertIsNone(report["summary"]["costPerConfirmedFindingUsd"])
 
+    def test_zero_calls_do_not_hide_usage_but_unknown_calls_do(self):
+        (self.root / "out").mkdir()
+        login = self.root / "login"
+        review = self.root / "review"
+        login.mkdir()
+        review.mkdir()
+        usage = {"inputTokens": 100, "cachedTokens": 90, "actualUsd": 0.10, "confirmedFindings": 1}
+        (review / "inference.json").write_text(json.dumps({"summary": usage, "attempts": [usage]}))
+        for rows in ([], [{}], None):
+            with self.subTest(rows=rows):
+                path = login / "inference.json"
+                if rows is None:
+                    path.unlink()
+                else:
+                    path.write_text(json.dumps({"summary": {"inputTokens": None, "actualUsd": None}, "attempts": rows}))
+                meta = {"requested": {"model": "m"}, "exit": 0, "seconds": 1, "attempts": [
+                    {"source": "login", "exit": 1, "seconds": 1, "output": str(login)},
+                    {"source": "swarm", "exit": 0, "seconds": 1, "output": str(review)},
+                ]}
+                summary = cli.write_report(self.root, meta, [])
+                self.assertEqual(len(meta["attempts"]), 2)
+                self.assertIsNone(meta["attempts"][0]["usage"]["inputTokens"])
+                self.assertEqual(summary["inputTokens"], 100 if rows == [] else None)
+                self.assertEqual(summary["cacheHitRate"], 0.9 if rows == [] else None)
+                self.assertEqual(summary["actualUsd"], 0.10 if rows == [] else None)
+                self.assertEqual(summary["costPerConfirmedFindingUsd"], 0.10 if rows == [] else None)
+                self.assertEqual(summary["missingReports"], int(rows is None))
+
     def claude_and_swarm(self):
         self.executable("claude", "raise SystemExit(1)")
         (self.config / "claude-oauth-token").write_text("setup-secret")
@@ -275,6 +321,24 @@ class WrapperTests(unittest.TestCase):
         for text in [dry.stdout, result.stdout, result.stderr, *(p.read_text() for p in run.rglob("*") if p.is_file())]:
             self.assertNotIn("-secret", text)
             self.assertNotIn("private-path", text)
+
+    def test_swarm_strips_private_and_exported_key_aliases(self):
+        self.claude_and_swarm()
+        self.env.update(SCENARIO="exhausted-fallback", RB_CONFIG_EFFORT="alternate-secret")
+        (self.config / "env").write_text(
+            f"RB_MODEL_BASE_URL={self.env.pop('RB_MODEL_BASE_URL')}\n"
+            f"MODEL_API_KEY={self.env.pop('MODEL_API_KEY')}\n"
+            "RB_API_KEY=model-secret\nRB_MODEL_ALIAS=alternate-secret\n"
+        )
+        result = self.invoke("--swarm-fallback-profile", "economy", "--api-fallback", "same-model", "--json")
+        first, second, swarm = self.records()
+        self.assertEqual(first["api_fields"], [])
+        self.assertEqual(second["api_fields"], [])
+        self.assertEqual(swarm["api_fields"], ["MODEL_API_KEY", "RB_MODEL_BASE_URL",
+                                               "RB_MODEL_EXTRA_BODY", "REV_ENGINE_API_FALLBACKS"])
+        self.assertTrue(swarm["selected_primary"])
+        run = Path(json.loads(result.stdout)["meta"]["run_dir"])
+        self.assertNotIn("-secret", (run / "run.json").read_text())
 
     def test_profile_never_restarts_a_failed_or_incomplete_swarm(self):
         self.claude_and_swarm()
@@ -431,6 +495,33 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(row["cachedTokens"], 15)
         self.assertEqual(row["uncachedTokens"], 5)
         self.assertEqual(row["outputTokens"], 1)
+
+    def test_failed_preflight_preserves_only_valid_usage(self):
+        endpoint = {"base_url": "https://test.example", "api_key": "test", "model": "m"}
+        for usage, expected in [
+            ({"prompt_tokens": 20, "prompt_cache_hit_tokens": 0, "completion_tokens": 1, "cost": 0.01},
+             (20, 0, 20, 1, 0.01)),
+            ({"prompt_tokens": "secret", "prompt_cache_hit_tokens": True, "completion_tokens": -1,
+              "cost": "secret", "prompt_cache_miss_tokens": 1.5}, (None,) * 5),
+        ]:
+            with self.subTest(usage=usage):
+                stream = io.BytesIO(json.dumps({"error": "secret", "usage": usage}).encode())
+                error = cli.urllib.error.HTTPError(endpoint["base_url"], 502, "secret", {}, stream)
+                row = {}
+                with patch.object(cli.urllib.request, "urlopen", side_effect=error):
+                    self.assertEqual(cli.endpoint_ready(endpoint, row), (False, "HTTP 502"))
+                self.assertEqual((row["httpStatus"], row["status"]), (502, "failed"))
+                self.assertNotIn("secret", json.dumps(row))
+                self.assertEqual(tuple(row.get(k) for k in ("inputTokens", "cachedTokens", "uncachedTokens",
+                                                            "outputTokens", "actualUsd")), expected)
+                self.assertTrue(stream.closed)
+
+    def test_legacy_zero_cache_is_unknown_but_derived_zero_misses_are_known(self):
+        for hits, expected in [(0, (None, None)), (10, (10, 0))]:
+            with self.subTest(hits=hits):
+                self.env.update(SCENARIO="legacy", LEGACY_HITS=str(hits))
+                usage = json.loads(self.invoke("--engine", "api", "--json").stdout)["meta"]["inference"]
+                self.assertEqual((usage["cachedTokens"], usage["uncachedTokens"]), expected)
 
     def test_original_engine_cost_field(self):
         self.assertEqual(cli.legacy_usage({"cost_usd": 0.02})["actualUsd"], 0.02)
