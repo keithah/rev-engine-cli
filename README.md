@@ -69,7 +69,13 @@ still goes through the updated engine; the fallback is recorded in
 - Disable with `--swarm-fallback off` or `REV_ENGINE_SWARM_FALLBACK=off`.
 - Pick another cheap model with `--swarm-model <model>` or `REV_ENGINE_SWARM_MODEL`.
 - Configure an endpoint without Hermes with `RB_MODEL_BASE_URL` and
-  `MODEL_API_KEY` in the environment or `~/.config/rev-engine/env`.
+  `MODEL_API_KEY` in the environment or `~/.config/rev-engine/env`, plus
+  `OPENROUTER_API_KEY` for an OpenRouter alternate.
+- Before starting a swarm on a candidate endpoint, the wrapper sends one
+  one-token chat completion. An endpoint that answers 429/403/5xx or times out
+  is skipped immediately and listed under `skipped` in `meta.swarm_fallback`,
+  rather than burning minutes in the swarm's own retries. Set
+  `REV_ENGINE_PREFLIGHT=off` to disable the check.
 
 Other variables for the reviewer — model API settings, keys — go in
 `~/.config/rev-engine/env` as `KEY=VALUE` lines, and never override a name

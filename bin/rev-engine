@@ -42,6 +42,8 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -586,6 +588,40 @@ def resolve_api_endpoint(model_override: str | None = None) -> dict[str, str] | 
     return candidates[0] if candidates else None
 
 
+def endpoint_ready(endpoint: dict[str, str], timeout: float = 15.0) -> tuple[bool, str]:
+    """Whether an endpoint answers a one-token chat completion right now.
+
+    A swarm on an out-of-quota or unreachable endpoint burns minutes retrying
+    every agent before failing, so check cheaply first and skip it.
+    """
+    url = endpoint["base_url"].rstrip("/") + "/chat/completions"
+    body = json.dumps({
+        "model": endpoint["model"],
+        "messages": [{"role": "user", "content": "Reply OK"}],
+        "max_tokens": 1,
+    }).encode()
+    request = urllib.request.Request(url, data=body, headers={
+        "Authorization": "Bearer " + endpoint["api_key"],
+        "Content-Type": "application/json",
+        "User-Agent": "node",
+        "x-title": "rev-engine",
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if 200 <= response.status < 300:
+                return True, ""
+            return False, f"HTTP {response.status}"
+    except urllib.error.HTTPError as error:
+        try:
+            detail = error.read().decode(errors="replace")
+        except Exception:
+            detail = ""
+        detail = re.sub(r"\s+", " ", detail).strip()[:160]
+        return False, f"HTTP {error.code}: {detail}" if detail else f"HTTP {error.code}"
+    except Exception as error:
+        return False, f"{type(error).__name__}: {str(error)[:160]}"
+
+
 def build_env(run: Path, *, nwo: str, number: int, base: str, head: str, repo: Path, settings: dict[str, str],
               setup_token: bool = False, setting_env: dict[str, str] | None = None) -> dict[str, str]:
     names = setting_env or available_settings(engine_home())
@@ -1022,7 +1058,9 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
     swarm_used: dict[str, str] | None = None
     swarm_env_used: dict[str, str] | None = None
     swarm_failure: str | None = None
+    swarm_skipped: list[dict[str, str]] = []
     last = results[-1] if results else None
+    preflight = os.environ.get("REV_ENGINE_PREFLIGHT", "on").strip().lower() not in ("0", "off", "false", "no")
     if (
         code != 0
         and settings.get("engine") == "claude-code"
@@ -1037,6 +1075,12 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
         else:
             note(f"claude is exhausted; switching to the swarm on {candidates[0]['model']} via {candidates[0]['provider']}")
             for candidate_index, endpoint in enumerate(candidates[:4]):
+                if preflight:
+                    ready, why = endpoint_ready(endpoint)
+                    if not ready:
+                        note(f"skipping {endpoint['provider']} ({endpoint['model']}): {why}")
+                        swarm_skipped.append({"provider": endpoint["provider"], "model": endpoint["model"], "reason": why})
+                        continue
                 provider_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", endpoint["provider"]).strip("-") or "provider"
                 log_name = "reviewer-swarm.log" if candidate_index == 0 else f"reviewer-swarm-{provider_slug}.log"
                 swarm_env = build_swarm_env(env, settings, endpoint, home)
@@ -1061,7 +1105,11 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
                 code = swarm_code
                 note(f"swarm fallback with {endpoint['model']} via {endpoint['provider']} failed")
             if swarm_used is None:
-                swarm_failure = "every cheap-model swarm fallback attempt failed"
+                swarm_failure = (
+                    "every cheap-model swarm fallback attempt failed"
+                    if any(row["source"] == "swarm" for row in results)
+                    else "no cheap-model endpoint is usable right now"
+                )
 
     total_seconds = round(sum(row["seconds"] for row in results), 1)
     swarm_rows = [row for row in results if row["source"] == "swarm"]
@@ -1080,7 +1128,7 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
         "auth": results[-1]["source"] if results else "installed-login",
         "attempts": results,
     }
-    if swarm_rows:
+    if swarm_rows or swarm_failure:
         meta["swarm_fallback"] = {
             "reason": "claude credentials exhausted",
             "status": "ok" if swarm_used else "failed",
@@ -1088,6 +1136,7 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
             "model": swarm_used["model"] if swarm_used else None,
             "base_url": swarm_used["base_url"] if swarm_used else None,
             "attempts": len(swarm_rows),
+            "skipped": swarm_skipped,
             "error": None if swarm_used else swarm_failure,
         }
     record = {"meta": meta, "settings": settings, "env": {k: v for k, v in env.items() if k.startswith("RB_")}}
