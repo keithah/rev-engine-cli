@@ -94,18 +94,46 @@ still goes through the updated engine; the fallback is recorded in
 - Configure an endpoint without Hermes with `RB_MODEL_BASE_URL` and
   `MODEL_API_KEY` in the environment or `~/.config/rev-engine/env`, plus
   `OPENROUTER_API_KEY` for an OpenRouter alternate.
-- Before starting a swarm on a candidate endpoint, the wrapper sends one
+- By default, before starting a swarm on a candidate endpoint, the wrapper sends one
   one-token chat completion. An endpoint that answers 429/403/5xx or times out
   is skipped immediately and listed under `skipped` in `meta.swarm_fallback`,
   rather than burning minutes in the swarm's own retries. Set
   `REV_ENGINE_PREFLIGHT=off` to disable the check.
 
-Other variables for the reviewer — model API settings, keys — go in
-`~/.config/rev-engine/env` as `KEY=VALUE` lines, and never override a name
-already set in the environment. `CLAUDE_CODE_OAUTH_TOKEN` is removed from the
-reviewer's environment, so neither a shell export nor a stale line in that file
-can override the credential the plan chose. Exported endpoint settings
-(`RB_MODEL_*`, `RB_FALLBACK_*`) pass through.
+Other reviewer settings and keys go in `~/.config/rev-engine/env` as
+`KEY=VALUE` lines. Shell values take precedence. The wrapper removes
+`CLAUDE_CODE_OAUTH_TOKEN` unless the credential plan selects the saved
+setup token. By default, exported endpoint settings (`RB_MODEL_*`,
+`RB_FALLBACK_*`) pass through.
+
+#### Run one profiled swarm after Claude credentials run out
+
+With the optimized engine, choose `--swarm-fallback-profile balanced`, `economy`
+or `maximum-quality` to keep Claude first and apply a [profile](#api-profiles-and-limits)
+only to its fallback. Check the model and endpoint with a dry run.
+
+```sh
+rev-engine --pinned-engine branch --engine claude-code \
+  --swarm-fallback-profile balanced --swarm-model deepseek/deepseek-v4.1-flash \
+  --swarm-concurrency 5 --token-report --cost-report --dry-run
+```
+
+Remove `--dry-run` to review. The wrapper checks local configuration before
+starting Claude. The first configured endpoint wins, in order of explicit
+model API settings, Hermes model and fallback providers, then OpenRouter.
+The wrapper keeps swarm credentials out of Claude's environment. Only when
+the selected Claude credentials fail on auth or quota does the wrapper start
+one swarm. It skips preflight even with `REV_ENGINE_PREFLIGHT=on`.
+
+Use [`--api-fallback same-model`](#optional-same-model-failover) to authorize
+the engine to retry individual chat requests on matching alternatives. By
+default all requests stay on the first endpoint. The wrapper never starts
+a second profiled swarm. Missing coverage, malformed output or a failed
+swarm aborts the review. Reports include failed Claude and swarm attempts.
+
+This flag requires Claude Code as the primary engine, enabled swarm fallback
+and a configured API endpoint. Use `--swarm` and `--profile` for a direct API
+swarm. Omit `--swarm-fallback-profile` to retain the existing fallback behavior.
 
 RevEngine itself is Apache-2.0, copyright Laude Institute. This repository is
 only the local runner; it contains none of their code.
@@ -270,8 +298,8 @@ as the base version and the diff is the same three-dot diff the PR page shows.
 
 `--set` accepts any `RB_CONFIG_*` setting the engine checkout reads (including
 the swarm's own `swarm_*` settings); unknown keys are refused.
-`--swarm-fallback auto|off` (default auto) and `--swarm-model <model>` control
-the claude-exhausted fallback without being container settings.
+`--swarm-fallback auto|off` (default auto), `--swarm-model <model>` and
+`--swarm-fallback-profile <profile>` control the Claude fallback in the wrapper.
 
 Two other flags are not container settings: `--setup-token` drives `claude` with only the
 saved setup token, and `--login-only` with only the installed CLI's login. The

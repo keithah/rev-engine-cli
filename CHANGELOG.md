@@ -7,6 +7,9 @@
 - Added opt-in API profiles, global and per-endpoint limits, cache-aware
   scheduling, explicit same-model request fallback and incremental review
   with a forced full-review override.
+- Added `--swarm-fallback-profile` for Claude-first reviews. After Claude
+  credentials run out, it runs one profiled swarm without preflight. Only
+  `--api-fallback same-model` enables per-request provider changes.
 - Matching concurrent incremental invocations can share a running review.
   Completed runs never satisfy a new invocation.
 - Isolated review outputs and PR worktrees per attempt or invocation.

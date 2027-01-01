@@ -52,6 +52,7 @@ import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 DEFAULT_ENGINE_HOME = Path.home() / "work" / "rev-engine"
 CACHE_HOME = Path(os.environ.get("REV_ENGINE_CACHE", Path.home() / ".cache" / "rev-engine")).expanduser().absolute()
@@ -762,9 +763,9 @@ def build_env(run: Path, *, nwo: str, number: int, base: str, head: str, repo: P
 
 def configure_runtime(args, env: dict, run: Path, repo: Path, mode: str) -> None:
     raw = env.pop("REV_ENGINE_API_FALLBACKS", None)
-    if args.api_fallback == "same-model":
-        configure_api_fallback(env, raw)
     if env["RB_CONFIG_ENGINE"] == "api":
+        if args.api_fallback == "same-model":
+            configure_api_fallback(env, raw)
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
 
     def directory(override, name: str, default: str) -> Path:
@@ -867,11 +868,14 @@ def redact_logs(env: dict):
         value for name, value in env.items()
         if value and name != "REV_ENGINE_SETUP_TOKEN" and re.search(r"(?:_KEY|_TOKEN|_SECRET|_PASSWORD|_CREDENTIALS)$", name)
     }
+    secrets.update(value for name, value in env.items()
+                   if value and name.startswith(("RB_MODEL_EXTRA_BODY", "RB_FALLBACK_EXTRA_BODY")))
     for item in json.loads(env.get("REV_ENGINE_API_FALLBACKS", "[]")):
         secrets.add(item["api_key"])
+    ordered = sorted(secrets, key=len, reverse=True)
 
     def redact(line: str) -> str:
-        for secret in secrets:
+        for secret in ordered:
             line = line.replace(secret, "[redacted]")
         return re.sub(r"https?://[^\s\"']+", lambda m: origin(m[0]), line)
 
@@ -931,6 +935,10 @@ def numeric(value) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+def object_rows(value) -> bool:
+    return isinstance(value, list) and all(isinstance(item, dict) for item in value)
+
+
 def legacy_usage(usage: dict) -> dict:
     """Legacy engine and one-token preflight results. Do not add reasoning or cache hits twice."""
     details = usage.get("prompt_tokens_details") or {}
@@ -960,16 +968,18 @@ def write_report(run: Path, meta: dict, preflights: list[dict]) -> dict:
         if not isinstance(summary, dict):
             missing += 1
             usage = (load_json(directory / "findings.json") or {}).get("usage") or {}
-            summary = legacy_usage(usage)
+            summary = legacy_usage(usage if isinstance(usage, dict) else {})
             # The original engine uses zero for both unknown and known zero.
             summary = {key: value or None for key, value in summary.items()}
         attempt["usage"] = summary
         totals.append(summary)
-        rows = report.get("attempts") or [{
-            **summary, "phase": "review", "status": "failed" if attempt["exit"] else "ok",
-            "latencyMs": round(attempt["seconds"] * 1000),
-            "model": attempt.get("model", meta["requested"]["model"]),
-        }]
+        rows = report.get("attempts")
+        if not rows or not object_rows(rows):
+            rows = [{
+                **summary, "phase": "review", "status": "failed" if attempt["exit"] else "ok",
+                "latencyMs": round(attempt["seconds"] * 1000),
+                "model": attempt.get("model", meta["requested"]["model"]),
+            }]
         for row in rows:
             requests.append({**row, "reviewAttempt": index, "source": attempt["source"]})
 
@@ -1266,6 +1276,49 @@ def build_swarm_env(base: dict[str, str], settings: dict[str, str], endpoint: di
     return env
 
 
+class SwarmPlan(NamedTuple):
+    endpoint: dict[str, str]
+    env: dict[str, str]
+
+
+def prepare_swarm(args, home, run, env, settings, repo, mode) -> SwarmPlan:
+    """Validate the opted-in fallback locally and keep its credentials out of Claude attempts."""
+    override = swarm_model_override(args)
+    candidates = resolve_api_candidates(override, prefer_cheap=True)
+    if not candidates:
+        raise Fail("--swarm-fallback-profile needs a configured API endpoint")
+    endpoint = candidates[0]
+    if origin(endpoint["base_url"]) == "[invalid endpoint]":
+        raise Fail("invalid swarm endpoint URL; use HTTPS without credentials, query or fragment")
+    model = endpoint["model"]
+    if not model or "," in model or (override and model != override.strip()):
+        raise Fail("the first swarm endpoint must use the selected single model")
+
+    swarm = build_swarm_env(env, settings, endpoint, home)
+    swarm["RB_CONFIG_PROFILE"] = args.swarm_fallback_profile
+    configure_runtime(args, swarm, run, repo, mode)
+    # Hermes can name any environment variable as a provider key. Strip aliases
+    # too, leaving only MODEL_API_KEY and the explicitly selected alternatives.
+    secrets = {candidate["api_key"].strip() for candidate in candidates}
+    try:
+        alternatives = json.loads(env.get("REV_ENGINE_API_FALLBACKS", "[]"))
+    except ValueError:
+        alternatives = []  # Unused settings need not be valid when failover is off.
+    if isinstance(alternatives, list):
+        secrets.update(item["api_key"].strip() for item in alternatives
+                       if isinstance(item, dict) and isinstance(item.get("api_key"), str))
+    secrets.discard("")
+    for name, value in list(env.items()):
+        if name.startswith("RB_MODEL_") or name in ("MODEL_API_KEY", "REV_ENGINE_API_FALLBACKS"):
+            del env[name]
+        elif name == "OPENROUTER_API_KEY" or (not name.startswith("RB_") and value.strip() in secrets):
+            del env[name]
+            swarm.pop(name, None)
+    for name in ("ANTHROPIC_AUTH_TOKEN", "FALLBACK_API_KEY"):
+        swarm.pop(name, None)
+    return SwarmPlan(endpoint, swarm)
+
+
 OUTPUTS = {"RB_OUT": "findings.json", "RB_DETAILS_OUT": "details.json",
            "RB_CONTEXT_OUT": "context.json", "RB_INFERENCE_OUT": "inference.json"}
 
@@ -1293,11 +1346,11 @@ def run_attempt(home: Path, env: dict, run: Path, quiet: bool, source: str, inde
         require_coverage = env.get("RB_CONFIG_PROFILE") and env.get("RB_CONFIG_SWARM") == "on"
         complete = (isinstance(coverage, dict) and type(coverage.get("planned")) is int
                     and type(coverage.get("completed")) is int and coverage["completed"] == coverage["planned"] > 0)
-        if not all(isinstance(data.get("findings"), list) for data in (findings, details)):
+        if not all(object_rows(data.get("findings")) for data in (findings, details)):
             note("reviewer did not produce complete findings and details")
             code = 1
-        elif require_coverage and not complete:
-            note("reviewer did not report complete coverage")
+        elif require_coverage and (not complete or not object_rows(report.get("attempts", []))):
+            note("reviewer did not report complete coverage and valid attempts")
             code = 1
         else:
             shutil.copytree(directory, run / "out", dirs_exist_ok=True)
@@ -1406,6 +1459,7 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
            repo: Path, base: str, head: str, number: int, pr_json: dict,
            sources: list[str] | None = None) -> int:
     home = engine_home()
+    swarm = prepare_swarm(args, home, run, env, settings, repo, mode) if args.swarm_fallback_profile else None
     configure_runtime(args, env, run, repo, mode)
     public = public_env(env)
     if args.dry_run:
@@ -1420,9 +1474,13 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
             say(f"  auth    {plan}{falls_back}")
         if env.get("RB_MODEL_BASE_URL"):
             say(f"  model api {public['RB_MODEL_BASE_URL']} (key present)")
-        if env.get("REV_ENGINE_API_FALLBACKS"):
-            say(f"  api fallback: {len(json.loads(env['REV_ENGINE_API_FALLBACKS']))} same-model alternative(s)")
-        if settings.get("engine") == "claude-code" and swarm_fallback_enabled(args):
+        api_env = swarm.env if swarm else env
+        if api_env.get("REV_ENGINE_API_FALLBACKS"):
+            say(f"  api fallback: {len(json.loads(api_env['REV_ENGINE_API_FALLBACKS']))} same-model alternative(s)")
+        if swarm:
+            say(f"  fallback when claude is exhausted: one {args.swarm_fallback_profile} swarm on "
+                f"{swarm.endpoint['model']} via {origin(swarm.endpoint['base_url'])} (no preflight)")
+        elif settings.get("engine") == "claude-code" and swarm_fallback_enabled(args):
             candidates = resolve_api_candidates(swarm_model_override(args), prefer_cheap=True)
             if candidates:
                 model = candidates[0]["model"]
@@ -1447,11 +1505,12 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
             shutil.rmtree(run)
             run = leader
         else:
-            meta = review_attempts(args, home, run, env, settings, mode, repo, base, head, number, sources)
+            meta = review_attempts(args, home, run, env, settings, mode, repo, base, head, number, sources, swarm)
     return display(args, run, meta)
 
 
-def review_attempts(args, home, run, env, settings, mode, repo, base, head, number, sources) -> dict:
+def review_attempts(args, home, run, env, settings, mode, repo, base, head, number, sources,
+                    swarm: SwarmPlan | None = None) -> dict:
     started = time.monotonic()
     if settings.get("engine") == "api":
         attempts = [("api", dict(env))]
@@ -1491,14 +1550,16 @@ def review_attempts(args, home, run, env, settings, mode, repo, base, head, numb
         and last is not None
         and credential_failure(Path(last["log"]))
     ):
-        candidates = resolve_api_candidates(swarm_model_override(args), prefer_cheap=True)
+        # A profiled swarm owns all provider retries. Another invocation would
+        # discard completed work, even if only one job failed.
+        candidates = [swarm.endpoint] if swarm else resolve_api_candidates(swarm_model_override(args), prefer_cheap=True)
         if not candidates:
             swarm_failure = "no cheap model endpoint found for the swarm fallback"
             note(f"claude is exhausted, but {swarm_failure}")
         else:
             note(f"claude is exhausted; switching to the swarm on {candidates[0]['model']} via {candidates[0]['provider']}")
             for candidate_index, endpoint in enumerate(candidates[:4]):
-                if preflight:
+                if preflight and not swarm:
                     preflights.append({"source": "swarm"})
                     ready, why = endpoint_ready(endpoint, preflights[-1])
                     if not ready:
@@ -1507,7 +1568,7 @@ def review_attempts(args, home, run, env, settings, mode, repo, base, head, numb
                         continue
                 provider_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", endpoint["provider"]).strip("-") or "provider"
                 log_name = "reviewer-swarm.log" if candidate_index == 0 else f"reviewer-swarm-{candidate_index}-{provider_slug}.log"
-                swarm_env = build_swarm_env(env, settings, endpoint, home)
+                swarm_env = swarm.env if swarm else build_swarm_env(env, settings, endpoint, home)
                 result = run_attempt(home, swarm_env, run, args.quiet, "swarm", len(results) + 1, log_name)
                 result.update(provider=endpoint["provider"], model=endpoint["model"], base_url=origin(endpoint["base_url"]))
                 results.append(result)
@@ -1555,6 +1616,8 @@ def review_attempts(args, home, run, env, settings, mode, repo, base, head, numb
             "skipped": swarm_skipped,
             "error": None if swarm_used else swarm_failure,
         }
+        if swarm:
+            meta["swarm_fallback"]["profile"] = args.swarm_fallback_profile
     meta["inference"] = write_report(run, meta, preflights)
     public = public_env(env)
     safe = {k: "[configured]" if public.get("RB_CONFIG_" + k.upper()) == "[configured]" else v
@@ -1721,6 +1784,8 @@ def add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cost-report", action="store_true", help="show estimated and actual cost")
     parser.add_argument("--swarm-fallback", choices=["auto", "off"], default=None,
                         help="when claude is exhausted, run a swarm on a cheap Hermes model (default auto)")
+    parser.add_argument("--swarm-fallback-profile", choices=PROFILES,
+                        help="after Claude credential exhaustion run one profiled API swarm without preflight")
     parser.add_argument("--swarm-model", help="cheap model for the claude-exhausted swarm fallback "
                                               "(default: Hermes' default model)")
     parser.add_argument("--prior", default="auto",
@@ -1801,13 +1866,17 @@ def settings_from(args) -> dict[str, str]:
             raise Fail("--incremental needs --swarm")
     if args.full_review or settings.get("full_review") == "on":
         settings.update(full_review="on", incremental="off")
-    optimized = any(key in settings for key in EFFICIENCY_SETTINGS)
+    optimized = args.swarm_fallback_profile or any(key in settings for key in EFFICIENCY_SETTINGS)
     if (optimized or args.api_fallback != "off" or args.scheduler_dir or args.state_dir) and not optimized_engine(home):
         raise Fail("these options need the optimized engine; use install-engine and --pinned-engine")
     if settings.get("profile") is not None and settings["profile"] not in PROFILES:
         raise Fail("unknown profile")
-    if settings["engine"] != "api" and (settings.get("profile") or args.api_fallback != "off"):
-        raise Fail("profiles and same-model fallback require --engine api (or --swarm with automatic selection)")
+    if args.swarm_fallback_profile and (settings["engine"] != "claude-code" or not swarm_fallback_enabled(args)):
+        raise Fail("--swarm-fallback-profile requires Claude Code with --swarm-fallback auto")
+    if settings["engine"] != "api" and settings.get("profile"):
+        raise Fail("--profile requires --engine api (or --swarm with automatic selection)")
+    if settings["engine"] != "api" and args.api_fallback != "off" and not args.swarm_fallback_profile:
+        raise Fail("--api-fallback same-model requires --engine api or --swarm-fallback-profile")
     for key in LIMITS:
         if key in settings and not re.fullmatch(r"[1-9][0-9]*", settings[key]):
             raise Fail(f"--{key.replace('_', '-')} needs a positive integer")

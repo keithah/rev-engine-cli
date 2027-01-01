@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 
@@ -30,28 +31,40 @@ if "-v" in sys.argv:
     sys.exit(0)
 env = os.environ
 scenario = env.get("SCENARIO", "")
+if scenario.startswith("exhausted-"):
+    scenario = "exhausted" if env["RB_CONFIG_ENGINE"] == "claude-code" else scenario.removeprefix("exhausted-")
 ids = [item["model"] for item in json.loads(env.get("REV_ENGINE_API_FALLBACKS", "[]"))]
+api_fields = ("REV_ENGINE_API_FALLBACKS", "MODEL_API_KEY", "RB_MODEL_BASE_URL",
+              "RB_MODEL_EXTRA_BODY", "OPENROUTER_API_KEY", "CUSTOM_ACCESS")
 with open(env["CALLS"], "a") as f:
     f.write(json.dumps({"alternatives": ids, "engine": env["RB_CONFIG_ENGINE"],
+                        "model": env["RB_CONFIG_MODEL"], "verifier": env.get("RB_CONFIG_VERIFIER"),
+                        "profile": env.get("RB_CONFIG_PROFILE"), "swarm": env.get("RB_CONFIG_SWARM"),
+                        "api_fields": sorted(key for key in api_fields if key in env),
+                        "selected_primary": env.get("MODEL_API_KEY") == "model-secret",
                         "output": env["RB_OUT"], "has_token": bool(env.get("CLAUDE_CODE_OAUTH_TOKEN"))}) + "\n")
 if scenario == "pause":
     deadline = time.monotonic() + 10
     while not Path(env["UNBLOCK"]).exists() and time.monotonic() < deadline:
         time.sleep(0.02)
 failed_token = scenario == "retry" and env.get("CLAUDE_CODE_OAUTH_TOKEN")
-failed = failed_token or scenario == "failure"
+failed = failed_token or scenario in ("failure", "exhausted")
+if scenario == "exhausted":
+    print("out of usage credits", file=sys.stderr)
 if failed_token:
     print("token expired", env["CLAUDE_CODE_OAUTH_TOKEN"], file=sys.stderr)
     Path(env["RB_OUT"]).with_name("fit.json").write_text('{"belongs": false}')
 if scenario == "fallback":
     for item in json.loads(env["REV_ENGINE_API_FALLBACKS"]):
         print(item["api_key"], file=sys.stderr)
-    print(env["MODEL_API_KEY"], env["RB_MODEL_BASE_URL"], file=sys.stderr)
+    print(env["MODEL_API_KEY"], env["RB_MODEL_BASE_URL"], env.get("RB_MODEL_EXTRA_BODY"), file=sys.stderr)
 findings = [{"title": "test", "severity": "high", "confirmed": True, "file": "file", "start_line": 1}] if failed or scenario == "finding" else []
 usage = {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
 Path(env["RB_OUT"]).write_text(json.dumps({"findings": findings, "usage": usage}))
 if scenario != "missing":
     Path(env["RB_DETAILS_OUT"]).write_text(json.dumps({"findings": findings}))
+if scenario == "malformed":
+    Path(env["RB_DETAILS_OUT"]).write_text('{"findings":')
 if scenario != "legacy":
     summary = {"inputTokens": 10 if failed else 90, "cachedTokens": 1 if failed else 81,
                "uncachedTokens": 9, "outputTokens": 4, "reasoningTokens": 3,
@@ -60,7 +73,8 @@ if scenario != "legacy":
                "coverage": {"completed": 1 if scenario == "incomplete" else 2, "planned": 2}}
     row = {"request": 1, "provider": "https://example.test", "phase": "review", "caller": "reviewer",
            "inputTokens": summary["inputTokens"], "status": "failed" if failed else "ok"}
-    Path(env["RB_INFERENCE_OUT"]).write_text(json.dumps({"summary": summary, "attempts": [row]}))
+    attempts = [None] if scenario == "bad-report" else [row]
+    Path(env["RB_INFERENCE_OUT"]).write_text(json.dumps({"summary": summary, "attempts": attempts}))
 sys.exit(1 if failed else 0)
 """
 
@@ -156,6 +170,7 @@ class WrapperTests(unittest.TestCase):
     def test_upstream_compatible_and_feature_detection(self):
         (self.engine / "src/main.ts").write_text("old engine")
         self.invoke("--swarm", "--profile", "balanced", expect=2)
+        self.invoke("--engine", "claude-code", "--swarm-fallback-profile", "balanced", expect=2)
         self.env["SCENARIO"] = "legacy"
         result = self.invoke("--engine", "api", "--token-report", "--cost-report")
         self.assertIn("10 in", result.stdout)
@@ -208,6 +223,104 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(report["summary"]["cacheHitRate"], 0.82)
         self.assertEqual(report["summary"]["actualUsd"], 0.04)
         self.assertIsNone(report["summary"]["costPerConfirmedFindingUsd"])
+
+    def claude_and_swarm(self):
+        self.executable("claude", "raise SystemExit(1)")
+        (self.config / "claude-oauth-token").write_text("setup-secret")
+        self.env.update(
+            OPENROUTER_API_KEY="unused-secret", CUSTOM_ACCESS="alternate-secret",
+            REV_ENGINE_API_FALLBACKS=json.dumps([
+                {"base_url": "https://two.example.test", "api_key": "wrong-secret", "model": "flash"},
+                {"base_url": "https://three.example.test", "api_key": "alternate-secret", "model": "org/flash"},
+            ]),
+        )
+
+    def test_profiled_swarm_follows_both_credentials_and_owns_failover(self):
+        self.claude_and_swarm()
+        self.env["SCENARIO"] = "exhausted-fallback"
+        args = ("--swarm-fallback-profile", "economy", "--api-fallback", "same-model")
+        dry = self.invoke(*args, "--dry-run")
+        self.assertIn("one economy swarm on org/flash", dry.stdout)
+        self.assertIn("1 same-model alternative", dry.stdout)
+        self.assertFalse(self.calls.exists())
+        result = self.invoke(*args, "--fail-on", "high", "--json")
+        calls = self.records()
+        self.assertEqual([row["engine"] for row in calls], ["claude-code", "claude-code", "api"])
+        self.assertEqual([row["has_token"] for row in calls], [True, False, False])
+        for row in calls[:2]:
+            self.assertEqual(row["api_fields"], [])
+            self.assertEqual(row["model"], "opus")
+            self.assertIsNone(row["profile"])
+            self.assertIsNone(row["swarm"])
+        swarm = calls[2]
+        self.assertTrue(swarm["selected_primary"])
+        self.assertEqual((swarm["profile"], swarm["swarm"]), ("economy", "on"))
+        self.assertEqual((swarm["model"], swarm["verifier"]), ("org/flash", "org/flash"))
+        self.assertEqual(swarm["alternatives"], ["org/flash"])
+        self.assertNotIn("OPENROUTER_API_KEY", swarm["api_fields"])
+        self.assertNotIn("CUSTOM_ACCESS", swarm["api_fields"])
+        meta = json.loads(result.stdout)["meta"]
+        self.assertEqual(meta["swarm_fallback"]["attempts"], 1)
+        self.assertEqual(meta["swarm_fallback"]["profile"], "economy")
+        self.assertEqual(meta["engine"], "api-swarm")
+        self.assertEqual(meta["inference"]["inputTokens"], 110)
+        self.assertEqual(meta["inference"]["preflights"], 0)
+        self.assertAlmostEqual(meta["inference"]["actualUsd"], 0.06)
+        run = Path(meta["run_dir"])
+        with (run / "out/inference.csv").open() as stream:
+            self.assertEqual([r["source"] for r in csv.DictReader(stream)], ["setup-token", "installed-login", "swarm"])
+        for text in [dry.stdout, result.stdout, result.stderr, *(p.read_text() for p in run.rglob("*") if p.is_file())]:
+            self.assertNotIn("-secret", text)
+            self.assertNotIn("private-path", text)
+
+    def test_profile_never_restarts_a_failed_or_incomplete_swarm(self):
+        self.claude_and_swarm()
+        scenarios = ("failure", "malformed", "bad-report", "incomplete", "legacy")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                self.env["SCENARIO"] = "exhausted-" + scenario
+                result = self.invoke("--login-only", "--swarm-fallback-profile", "maximum-quality",
+                                     "--swarm-model", "org/selected", "--json", expect=1)
+                meta = json.loads(result.stdout)["meta"]
+                self.assertEqual([a["source"] for a in meta["attempts"]], ["installed-login", "swarm"])
+                self.assertEqual(meta["attempts"][-1]["model"], "org/selected")
+                self.assertEqual(meta["swarm_fallback"]["status"], "failed")
+                self.assertEqual(self.records()[-2]["api_fields"], [])
+                self.assertEqual(self.records()[-1]["alternatives"], [])
+                run = Path(meta["run_dir"])
+                self.assertFalse((run / "out/findings.json").exists())
+                self.assertEqual(len(json.loads((run / "out/inference.json").read_text())["attempts"]), 2)
+                self.assertIsNone(meta["inference"]["confirmedFindings"])
+        self.assertEqual(len(self.records()), 2 * len(scenarios))
+
+    def test_preflight_and_whole_swarm_retries_are_legacy_only(self):
+        self.claude_and_swarm()
+        self.env.update(SCENARIO="exhausted-failure", REV_ENGINE_PREFLIGHT="on")
+        with patch.multiple(cli, CONFIG_HOME=self.config, CACHE_HOME=self.cache, HERMES_HOME=self.root / ".hermes",
+                            SETUP_TOKEN_FILE=self.config / "claude-oauth-token", _NODE_BIN=None), \
+                patch.dict(os.environ, self.env, clear=True), \
+                patch.object(cli, "endpoint_ready", return_value=(True, "")) as preflight, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            args = ["branch", "--repo", str(self.repo), "--setup-token"]
+            self.assertEqual(cli.main([*args, "--swarm-fallback-profile", "balanced"]), 1)
+            preflight.assert_not_called()
+            self.assertEqual(cli.main(args), 1)
+            self.assertEqual(preflight.call_count, 2)
+        self.assertEqual([row["profile"] for row in self.records()], [None, "balanced", None, None, None])
+
+    def test_profile_cannot_replace_claude_or_override_disabled_fallback(self):
+        self.claude_and_swarm()
+        args = ("--swarm-fallback-profile", "balanced")
+        for extra in (("--swarm-fallback", "off"), ("--engine", "api"), ("--swarm",), ("--profile", "economy"),
+                      ("--api-fallback", "same-model", "--swarm-model", "org/other")):
+            with self.subTest(extra=extra):
+                self.invoke(*args, *extra, expect=2)
+        self.invoke("--engine", "claude-code", "--api-fallback", "same-model", expect=2)
+        self.assertFalse(self.calls.exists())
+        self.invoke(*args)
+        self.env["SCENARIO"] = "failure"
+        self.invoke(*args, expect=1)
+        self.assertEqual([row["engine"] for row in self.records()], ["claude-code", "claude-code"])
 
     def test_failure_records_usage_without_promoting_output(self):
         for scenario in ("failure", "incomplete", "missing", "legacy"):
