@@ -56,7 +56,7 @@ from typing import NamedTuple
 
 DEFAULT_ENGINE_HOME = Path.home() / "work" / "rev-engine"
 CACHE_HOME = Path(os.environ.get("REV_ENGINE_CACHE", Path.home() / ".cache" / "rev-engine")).expanduser().absolute()
-ENGINE_PIN = "60170fc474e99eeb1a4fef8ff14b4fcc4895d30f"
+ENGINE_PIN = "4548687451aae950bb2bb09cc58a2512a10da342"
 ENGINE_FORK = "https://github.com/keithah/rev-engine.git"
 PROFILES = ("balanced", "economy", "maximum-quality")
 LIMITS = ("swarm_concurrency", "provider_concurrency", "rpm", "tpm")
