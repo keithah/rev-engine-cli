@@ -35,20 +35,33 @@ Exit codes
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_ENGINE_HOME = Path.home() / "work" / "rev-engine"
-CACHE_HOME = Path(os.environ.get("REV_ENGINE_CACHE", Path.home() / ".cache" / "rev-engine"))
+CACHE_HOME = Path(os.environ.get("REV_ENGINE_CACHE", Path.home() / ".cache" / "rev-engine")).expanduser().absolute()
+ENGINE_PIN = "PENDING_ENGINE_SHA"
+ENGINE_FORK = "https://github.com/keithah/rev-engine.git"
+PROFILES = ("balanced", "economy", "maximum-quality")
+LIMITS = ("swarm_concurrency", "provider_concurrency", "rpm", "tpm")
+EFFICIENCY_SETTINGS = (
+    "profile", "incremental", "full_review", "swarm_hedge", "cache_aware", "provider_limits", "pricing", *LIMITS,
+)
 HERMES_HOME = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
 SEVERITIES = ["high", "medium", "low"]
 SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -145,7 +158,7 @@ def nwo_of(repo: Path) -> str:
     url = sh(["git", "config", "--get", f"remote.{primary_remote(repo)}.url"], cwd=repo, check=False).stdout.strip()
     if not url:
         return f"local/{repo.name}"
-    match = re.search(r"[/:]([^/:]+)/([^/]+?)(?:\.git)?$", url)
+    match = re.search(r"[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?$", url)
     if not match:
         return f"local/{repo.name}"
     return f"{match.group(1)}/{match.group(2)}"
@@ -189,12 +202,22 @@ def require_clean(repo: Path) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def private_dir(path: Path) -> Path:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stat = path.lstat()
+    if path.is_symlink() or stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+        raise Fail(f"{path} must be a private directory owned by the current user (mode 0700)")
+    return path
+
+
 def new_run_dir(label: str) -> Path:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-") or "run"
-    run = CACHE_HOME / "runs" / f"{stamp}-{slug}"
-    for sub in ("pr", "out", "logs"):
-        (run / sub).mkdir(parents=True, exist_ok=True)
+    root = CACHE_HOME / "runs"
+    root.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix=f"{stamp}-{slug[:160]}-", dir=root))
+    for sub in ("pr", "out", "logs", "attempts"):
+        (run / sub).mkdir(mode=0o700)
     return run
 
 
@@ -363,7 +386,14 @@ def available_settings(home: Path) -> dict[str, str]:
         ):
             name = match.group(1)
             found[name.lower()] = f"RB_CONFIG_{name}"
+    if optimized_engine(home):
+        found.update({key: "RB_CONFIG_" + key.upper() for key in EFFICIENCY_SETTINGS})
     return {**FALLBACK_SETTING_ENV, **found}
+
+
+def optimized_engine(home: Path) -> bool:
+    source = (home / "src" / "main.ts").read_text(errors="replace")
+    return "RB_CONFIG_PROFILE" in source and "RB_INFERENCE_OUT" in source
 
 
 def _hermes_env_value(name: str, file_env: dict[str, str]) -> str:
@@ -496,6 +526,7 @@ def hermes_candidates() -> list[dict[str, str]]:
         entries.append({
             "provider": str(provider or "hermes"),
             "model": default_model or SWARM_DEFAULT_MODEL,
+            "declared_model": default_model,
             "base_url": base_url,
             "api_key": api_key,
             "source": "hermes model",
@@ -518,6 +549,7 @@ def hermes_candidates() -> list[dict[str, str]]:
                 entries.append({
                     "provider": str(name),
                     "model": model,
+                    "declared_model": str(item.get("model") or "").strip(),
                     "base_url": base_url,
                     "api_key": api_key,
                     "source": "hermes fallback_provider",
@@ -588,7 +620,58 @@ def resolve_api_endpoint(model_override: str | None = None) -> dict[str, str] | 
     return candidates[0] if candidates else None
 
 
-def endpoint_ready(endpoint: dict[str, str], timeout: float = 15.0) -> tuple[bool, str]:
+def origin(url: str) -> str:
+    """Only an HTTP(S) origin may appear in metadata. Keep keys out of URLs."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname
+        local = host in ("localhost", "127.0.0.1", "::1")
+        if (parsed.scheme != "https" and not (local and parsed.scheme == "http")) or not host:
+            return "[invalid endpoint]"
+        if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+            return "[invalid endpoint]"
+        port = parsed.port
+        host = f"[{host}]" if ":" in host else host
+        return f"{parsed.scheme}://{host}" + (f":{port}" if port is not None else "")
+    except ValueError:
+        return "[invalid endpoint]"
+
+
+def configure_api_fallback(env: dict[str, str], raw: str | None) -> None:
+    """Only the engine can retry a single job without also restarting completed jobs."""
+    model = env["RB_CONFIG_MODEL"]
+    if env.get("RB_MODEL_API", "chat").strip() != "chat" or "," in model:
+        raise Fail("--api-fallback same-model requires one explicit model on the chat protocol")
+    if raw:
+        try:
+            candidates = json.loads(raw)
+        except ValueError:
+            raise Fail("REV_ENGINE_API_FALLBACKS must be a JSON array") from None
+        if not isinstance(candidates, list):
+            raise Fail("REV_ENGINE_API_FALLBACKS must be a JSON array")
+    else:
+        candidates = [entry for entry in hermes_candidates() if entry["declared_model"] == model]
+    selected = []
+    seen = {env["RB_MODEL_BASE_URL"].rstrip("/")}
+    for endpoint in candidates:
+        keys = ("base_url", "api_key", "model")
+        if not isinstance(endpoint, dict) or not all(isinstance(endpoint.get(k), str) and endpoint[k].strip() for k in keys):
+            raise Fail("each API alternative needs base_url, api_key and model")
+        url = endpoint["base_url"].rstrip("/")
+        if endpoint["model"] != model or url in seen:
+            continue
+        if origin(url) == "[invalid endpoint]":
+            raise Fail("invalid API alternative URL; use HTTPS without credentials, query or fragment")
+        selected.append({key: endpoint[key] for key in keys})
+        seen.add(url)
+        if len(selected) == 3:
+            break
+    if not selected:
+        raise Fail("no distinct endpoint explicitly configured for this exact model")
+    env["REV_ENGINE_API_FALLBACKS"] = json.dumps(selected)
+
+
+def endpoint_ready(endpoint: dict[str, str], row: dict, timeout: float = 15.0) -> tuple[bool, str]:
     """Whether an endpoint answers a one-token chat completion right now.
 
     A swarm on an out-of-quota or unreachable endpoint burns minutes retrying
@@ -600,26 +683,34 @@ def endpoint_ready(endpoint: dict[str, str], timeout: float = 15.0) -> tuple[boo
         "messages": [{"role": "user", "content": "Reply OK"}],
         "max_tokens": 1,
     }).encode()
-    request = urllib.request.Request(url, data=body, headers={
-        "Authorization": "Bearer " + endpoint["api_key"],
-        "Content-Type": "application/json",
-        "User-Agent": "node",
-        "x-title": "rev-engine",
-    })
+    started = time.monotonic()
+    row.update(phase="preflight", caller="preflight", provider=origin(url), model=endpoint["model"], status="failed")
     try:
+        if row["provider"] == "[invalid endpoint]":
+            return False, "invalid endpoint"
+        request = urllib.request.Request(url, data=body, headers={
+            "Content-Type": "application/json", "User-Agent": "node", "x-title": "rev-engine",
+        })
+        request.add_unredirected_header("Authorization", "Bearer " + endpoint["api_key"])
         with urllib.request.urlopen(request, timeout=timeout) as response:
+            row["httpStatus"] = response.status
             if 200 <= response.status < 300:
+                row["status"] = "ok"
+                try:
+                    usage = json.loads(response.read(1_000_000)).get("usage")
+                    if isinstance(usage, dict):
+                        row.update(legacy_usage(usage))
+                except (ValueError, AttributeError):
+                    pass
                 return True, ""
             return False, f"HTTP {response.status}"
     except urllib.error.HTTPError as error:
-        try:
-            detail = error.read().decode(errors="replace")
-        except Exception:
-            detail = ""
-        detail = re.sub(r"\s+", " ", detail).strip()[:160]
-        return False, f"HTTP {error.code}: {detail}" if detail else f"HTTP {error.code}"
+        row["httpStatus"] = error.code
+        return False, f"HTTP {error.code}"
     except Exception as error:
-        return False, f"{type(error).__name__}: {str(error)[:160]}"
+        return False, type(error).__name__
+    finally:
+        row["latencyMs"] = round(1000 * (time.monotonic() - started))
 
 
 def build_env(run: Path, *, nwo: str, number: int, base: str, head: str, repo: Path, settings: dict[str, str],
@@ -669,13 +760,61 @@ def build_env(run: Path, *, nwo: str, number: int, base: str, head: str, repo: P
     return env
 
 
+def configure_runtime(args, env: dict, run: Path, repo: Path, mode: str) -> None:
+    raw = env.pop("REV_ENGINE_API_FALLBACKS", None)
+    if args.api_fallback == "same-model":
+        configure_api_fallback(env, raw)
+    if env["RB_CONFIG_ENGINE"] == "api":
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+
+    def directory(override, name: str, default: str) -> Path:
+        path = Path(override or os.environ.get(name) or env.get(name) or CACHE_HOME / default).expanduser().resolve()
+        if path.is_relative_to(repo.resolve()) or path.is_relative_to(Path(env["RB_REPO"]).resolve()):
+            raise Fail(f"{name} must live outside the repository being reviewed")
+        return path if args.dry_run else private_dir(path)
+
+    if env.get("RB_CONFIG_PROFILE") or args.state_dir or env.get("RB_CONFIG_INCREMENTAL") == "on":
+        root = directory(args.state_dir, "RB_STATE_DIR", "state")
+        branch = sh(["git", "symbolic-ref", "-q", "HEAD"], cwd=repo, check=False).stdout.strip() if mode == "branch" else ""
+        scope = [str(repo.resolve()), mode, env["RB_NWO"], env["RB_PR_NUMBER"], branch]
+        env["RB_STATE_DIR"] = str(root / hashlib.sha256(json.dumps(scope).encode()).hexdigest())
+    limits = ("profile", "provider_limits", "cache_aware", *LIMITS)
+    if args.scheduler_dir or any(env.get("RB_CONFIG_" + key.upper()) for key in limits):
+        env["RB_SCHEDULER_DIR"] = str(directory(args.scheduler_dir, "RB_SCHEDULER_DIR", "scheduler"))
+    env["RB_INFERENCE_OUT"] = str(run / "out" / "inference.json")
+
+
 # --------------------------------------------------------------------------- #
 # the reviewer
 # --------------------------------------------------------------------------- #
 
 
+def pinned_engine(install: bool = False) -> Path:
+    """Keep the fork alongside any existing checkout. Never update one in place."""
+    if not re.fullmatch(r"[a-f0-9]{40}", ENGINE_PIN):
+        raise Fail("this build does not yet specify an engine commit")
+    root = CACHE_HOME / "engines"
+    target = root / ENGINE_PIN
+    if install and not target.exists():
+        private_dir(root)
+        with tempfile.TemporaryDirectory(dir=root) as staging:
+            checkout = Path(staging) / "fork"
+            sh(["git", "init", "-q", str(checkout)])
+            sh(["git", "remote", "add", "origin", ENGINE_FORK], cwd=checkout)
+            sh(["git", "fetch", "--quiet", "--depth=1", "origin", ENGINE_PIN], cwd=checkout)
+            sh(["git", "checkout", "-q", "--detach", ENGINE_PIN], cwd=checkout)
+            if out(["git", "rev-parse", "HEAD"], cwd=checkout) != ENGINE_PIN:
+                raise Fail("unexpected fork revision")
+            checkout.rename(target)
+    if not (target / ".git").is_dir():
+        raise Fail("missing pinned engine; run rev-engine install-engine")
+    if commit_sha(target, "HEAD") != ENGINE_PIN or out(["git", "status", "--porcelain"], cwd=target):
+        raise Fail("pinned engine was modified; use an unmodified checkout of the pinned revision")
+    return target
+
+
 def engine_home() -> Path:
-    home = Path(os.environ.get("REV_ENGINE_HOME", DEFAULT_ENGINE_HOME)).expanduser()
+    home = Path(os.environ.get("REV_ENGINE_HOME", DEFAULT_ENGINE_HOME)).expanduser().absolute()
     entry = home / "src" / "main.ts"
     if not entry.is_file():
         raise Fail(f"no RevEngine checkout at {home} (expected src/main.ts); set REV_ENGINE_HOME or clone it there")
@@ -723,28 +862,45 @@ def node_bin() -> str:
 _NODE_BIN: str | None = None
 
 
+def redact_logs(env: dict):
+    secrets = {
+        value for name, value in env.items()
+        if value and name != "REV_ENGINE_SETUP_TOKEN" and re.search(r"(?:_KEY|_TOKEN|_SECRET|_PASSWORD|_CREDENTIALS)$", name)
+    }
+    for item in json.loads(env.get("REV_ENGINE_API_FALLBACKS", "[]")):
+        secrets.add(item["api_key"])
+
+    def redact(line: str) -> str:
+        for secret in secrets:
+            line = line.replace(secret, "[redacted]")
+        return re.sub(r"https?://[^\s\"']+", lambda m: origin(m[0]), line)
+
+    return redact
+
+
 def run_reviewer(home: Path, env: dict[str, str], run: Path, quiet: bool, log_name: str = "reviewer.log") -> int:
     log_path = run / "logs" / log_name
     note(f"reviewing with the rev-engine in {home}")
     note(f"run directory {run}")
+    redact = redact_logs(env)
     with log_path.open("w") as log:
-        process = subprocess.Popen(
+        with subprocess.Popen(
             [node_bin(), str(home / "src" / "main.ts")],
             cwd=home,
             env=env,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
-        )
-        assert process.stdout is not None and process.stderr is not None
-        for line in process.stderr:
-            log.write(line)
-            log.flush()
-            if not quiet:
-                print(line.rstrip(), file=sys.stderr, flush=True)
-        forwarded = process.stdout.read()
-        log.write(forwarded)
-    return process.wait()
+            errors="replace",
+        ) as process:
+            assert process.stdout is not None
+            for line in process.stdout:
+                line = redact(line)
+                log.write(line)
+                log.flush()
+                if not quiet:
+                    print(line.rstrip(), file=sys.stderr, flush=True)
+            return process.wait()
 
 
 # --------------------------------------------------------------------------- #
@@ -754,9 +910,120 @@ def run_reviewer(home: Path, env: dict[str, str], run: Path, quiet: bool, log_na
 
 def load_json(path: Path) -> dict | None:
     try:
-        return json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        obj = json.loads(path.read_text())
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError):
         return None
+
+
+USAGE_KEYS = (
+    "inputTokens", "cachedTokens", "uncachedTokens", "cacheWriteTokens", "outputTokens",
+    "reasoningTokens", "actualUsd", "estimatedUsd",
+)
+REPORT_FIELDS = (
+    "reviewAttempt", "source", "request", "attempt", "caller", "phase", "provider", "model",
+    "hedged", "fallback", "status", "httpStatus", "latencyMs", "queueMs", "ttftMs",
+    "outputTokensPerSecond", *USAGE_KEYS,
+)
+
+
+def numeric(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def legacy_usage(usage: dict) -> dict:
+    """Legacy engine and one-token preflight results. Do not add reasoning or cache hits twice."""
+    details = usage.get("prompt_tokens_details") or {}
+    if not isinstance(details, dict):
+        details = {}
+    inputs = usage.get("prompt_tokens", usage.get("input_tokens"))
+    hits = usage.get("prompt_cache_hit_tokens", usage.get("cached_tokens", details.get("cached_tokens")))
+    misses = usage.get("prompt_cache_miss_tokens")
+    if misses is None and numeric(inputs) and numeric(hits) and inputs >= hits:
+        misses = inputs - hits
+    return {
+        "inputTokens": inputs, "cachedTokens": hits, "uncachedTokens": misses,
+        "outputTokens": usage.get("completion_tokens", usage.get("output_tokens")),
+        "actualUsd": usage.get("cost"),
+    }
+
+
+def write_report(run: Path, meta: dict, preflights: list[dict]) -> dict:
+    """Roll up all attempts. Preserve unknown totals when even one attempt lacks usage."""
+    totals = list(preflights)
+    requests = list(preflights)
+    missing = 0
+    for index, attempt in enumerate(meta["attempts"], 1):
+        directory = Path(attempt["output"])
+        report = load_json(directory / "inference.json") or {}
+        summary = report.get("summary")
+        if not isinstance(summary, dict):
+            missing += 1
+            usage = (load_json(directory / "findings.json") or {}).get("usage") or {}
+            summary = legacy_usage(usage)
+            # The original engine uses zero for both unknown and known zero.
+            summary = {key: value or None for key, value in summary.items()}
+        attempt["usage"] = summary
+        totals.append(summary)
+        rows = report.get("attempts") or [{
+            **summary, "phase": "review", "status": "failed" if attempt["exit"] else "ok",
+            "latencyMs": round(attempt["seconds"] * 1000),
+            "model": attempt.get("model", meta["requested"]["model"]),
+        }]
+        for row in rows:
+            requests.append({**row, "reviewAttempt": index, "source": attempt["source"]})
+
+    def total(key: str):
+        values = [row.get(key) for row in totals]
+        return sum(values) if all(numeric(v) for v in values) else None
+
+    last = totals[-1]
+    combined = dict(last) if len(totals) == 1 else {}
+    combined.update({key: total(key) for key in (*USAGE_KEYS, "retries", "hedges", "cancelled", "wasted")})
+    inputs, cached = combined["inputTokens"], combined["cachedTokens"]
+    confirmed = last.get("confirmedFindings") if not meta["exit"] else None
+    cost = combined["actualUsd"]
+    if cost is None:
+        cost = combined["estimatedUsd"]
+    combined.update(
+        cacheHitRate=cached / inputs if inputs and cached is not None else None,
+        latencyMs=round(meta["seconds"] * 1000),
+        coverage=last.get("coverage"), confirmedFindings=confirmed,
+        costPerConfirmedFindingUsd=cost / confirmed if confirmed and cost is not None else None,
+        missingReports=missing, preflights=len(preflights),
+    )
+    directory = run / "out"
+    payload = {"summary": combined, "attempts": requests}
+    (directory / "inference.json").write_text(json.dumps(payload, indent=2) + "\n")
+    with (directory / "inference.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=REPORT_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        for row in requests:
+            # Prevent formula interpretation when opening an untrusted field in a spreadsheet.
+            writer.writerow({k: "'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")) else v
+                             for k, v in row.items()})
+    return combined
+
+
+def render_report(args, meta: dict) -> None:
+    summary = meta["inference"]
+
+    def show(key: str, fmt: str = "", prefix: str = "") -> str:
+        value = summary.get(key)
+        return prefix + format(value, fmt) if numeric(value) else "unknown"
+
+    if args.token_report:
+        say(f"  tokens   {show('inputTokens')} in · {show('cachedTokens')} cached "
+            f"({show('cacheHitRate', '.1%')}) · {show('uncachedTokens')} uncached · "
+            f"{show('outputTokens')} out · {show('reasoningTokens')} reasoning")
+    if args.cost_report:
+        say(f"  cost     {show('actualUsd', '.6f', '$')} actual · {show('estimatedUsd', '.6f', '$')} estimated · "
+            f"{show('costPerConfirmedFindingUsd', '.6f', '$')} per confirmed finding")
+    if args.token_report or args.cost_report:
+        coverage = summary.get("coverage")
+        if isinstance(coverage, dict) and {"completed", "planned"} <= coverage.keys():
+            say(f"  coverage {coverage['completed']}/{coverage['planned']}")
+        say(f"  reports  {meta['run_dir']}/out/inference.json and inference.csv")
 
 
 def render(run: Path, meta: dict, json_mode: bool) -> tuple[int, int]:
@@ -789,7 +1056,7 @@ def render(run: Path, meta: dict, json_mode: bool) -> tuple[int, int]:
 
     tense = {"high": "high", "medium": "medium", "low": "low"}
     counts = {name: sum(1 for row in rows if row.get("severity") == name) for name in SEVERITIES}
-    head = f"{len(rows)} finding(s)"
+    head = "review failed" if meta["exit"] else f"{len(rows)} finding(s)"
     if rows:
         head += " — " + ", ".join(f"{counts[name]} {tense[name]}" for name in SEVERITIES if counts[name])
     engine_label = meta['engine']
@@ -860,9 +1127,9 @@ def do_branch(args, settings: dict[str, str]) -> int:
     run = new_run_dir(f"branch-{nwo_of(repo).replace('/', '-')}-{head[:8]}")
     pr_json = write_inputs(run, nwo=nwo_of(repo), number=args.pr_number, base=base,
                            head=head, diff=diff, title=f"[branch] {title}", body=body)
-    sources = auth_sources(auth_mode(args.setup_token, args.login_only))
+    sources = [] if settings["engine"] == "api" else auth_sources(auth_mode(args.setup_token, args.login_only))
     env = build_env(run, nwo=nwo_of(repo), number=args.pr_number, base=base, head=head,
-                    repo=repo, settings=settings, setup_token=sources[0] == "setup-token")
+                    repo=repo, settings=settings, setup_token=sources[:1] == ["setup-token"])
     return finish(args, run, env, settings, mode="branch", repo=repo, base=base, head=head,
                   number=args.pr_number, pr_json=pr_json, sources=sources)
 
@@ -889,16 +1156,12 @@ def do_pr(args, settings: dict[str, str]) -> int:
         sh(["git", "fetch", "--quiet", remote, base_ref], cwd=repo, check=False)
     base = merge_base(repo, base_ref, head)
 
-    worktree = CACHE_HOME / "worktrees" / f"pr-{args.number}-{head[:8]}"
-    created = False
-    if not (worktree / ".git").exists():
-        worktree.parent.mkdir(parents=True, exist_ok=True)
-        if worktree.exists():
-            shutil.rmtree(worktree, ignore_errors=True)
-        sh(["git", "worktree", "add", "--detach", "--force", str(worktree), head], cwd=repo)
-        created = True
+    trees = CACHE_HOME / "worktrees"
+    trees.mkdir(parents=True, exist_ok=True)
+    worktree = Path(tempfile.mkdtemp(prefix=f"pr-{args.number}-{head[:8]}-", dir=trees))
 
     try:
+        sh(["git", "worktree", "add", "--detach", str(worktree), head], cwd=repo)
         diff = sh(["git", "diff", "--no-color", f"{base}..{head}"], cwd=repo).stdout
         if not diff.strip():
             raise Fail(f"PR {args.number} has no diff against {base_ref}")
@@ -907,13 +1170,13 @@ def do_pr(args, settings: dict[str, str]) -> int:
                                diff=diff, title=data.get("title", ""), body=data.get("body", "") or "")
         if args.prior != "off":
             collect_prior(args, run, nwo_of(repo), args.number)
-        sources = auth_sources(auth_mode(args.setup_token, args.login_only))
+        sources = [] if settings["engine"] == "api" else auth_sources(auth_mode(args.setup_token, args.login_only))
         env = build_env(run, nwo=nwo_of(repo), number=args.number, base=base, head=head,
-                        repo=worktree, settings=settings, setup_token=sources[0] == "setup-token")
+                        repo=worktree, settings=settings, setup_token=sources[:1] == ["setup-token"])
         return finish(args, run, env, settings, mode="pr", repo=repo, base=base, head=head,
                       number=args.number, pr_json=pr_json, sources=sources)
     finally:
-        if created and not args.keep:
+        if not args.keep:
             sh(["git", "worktree", "remove", "--force", str(worktree)], cwd=repo, check=False)
 
 
@@ -997,13 +1260,154 @@ def build_swarm_env(base: dict[str, str], settings: dict[str, str], endpoint: di
     env[names.get("verifier", "RB_CONFIG_VERIFIER")] = model
     env["RB_MODEL_BASE_URL"] = endpoint["base_url"]
     env["MODEL_API_KEY"] = endpoint["api_key"]
+    if base.get("RB_MODEL_BASE_URL", "").rstrip("/") != endpoint["base_url"].rstrip("/"):
+        for key in ("RB_MODEL_EXTRA_BODY", "RB_MODEL_EXTRA_BODY_BY_MODEL"):
+            env.pop(key, None)
     return env
+
+
+OUTPUTS = {"RB_OUT": "findings.json", "RB_DETAILS_OUT": "details.json",
+           "RB_CONTEXT_OUT": "context.json", "RB_INFERENCE_OUT": "inference.json"}
+
+
+def run_attempt(home: Path, env: dict, run: Path, quiet: bool, source: str, index: int, log_name: str) -> dict:
+    directory = run / "attempts" / f"{index:02}-{source}"
+    directory.mkdir(mode=0o700)
+    paths = {key: str(directory / filename) for key, filename in OUTPUTS.items()}
+    if env.get("RB_TRANSCRIPT_OUT"):
+        paths["RB_TRANSCRIPT_OUT"] = str(directory / "transcript.json")
+    started = time.monotonic()
+    try:
+        code = run_reviewer(home, {**env, **paths}, run, quiet, log_name=log_name)
+    except OSError as error:
+        (run / "logs" / log_name).write_text(f"reviewer could not run ({type(error).__name__})\n")
+        code = 1
+    except KeyboardInterrupt:
+        code = 130
+    if code == 0:
+        findings = load_json(directory / "findings.json") or {}
+        details = load_json(directory / "details.json") or {}
+        report = load_json(directory / "inference.json") or {}
+        summary = report.get("summary")
+        coverage = summary.get("coverage") if isinstance(summary, dict) else None
+        require_coverage = env.get("RB_CONFIG_PROFILE") and env.get("RB_CONFIG_SWARM") == "on"
+        complete = (isinstance(coverage, dict) and type(coverage.get("planned")) is int
+                    and type(coverage.get("completed")) is int and coverage["completed"] == coverage["planned"] > 0)
+        if not all(isinstance(data.get("findings"), list) for data in (findings, details)):
+            note("reviewer did not produce complete findings and details")
+            code = 1
+        elif require_coverage and not complete:
+            note("reviewer did not report complete coverage")
+            code = 1
+        else:
+            shutil.copytree(directory, run / "out", dirs_exist_ok=True)
+    return {"source": source, "exit": code, "seconds": round(time.monotonic() - started, 3),
+            "log": str(run / "logs" / log_name), "output": str(directory)}
+
+
+def invocation_key(home: Path, run: Path, repo: Path, mode: str, env: dict) -> str | None:
+    """Only join a live API review with identical inputs, engine and effective credentials."""
+    if (env.get("RB_CONFIG_INCREMENTAL") != "on" or env.get("RB_CONFIG_FULL_REVIEW") == "on"
+            or env.get("RB_CONFIG_ENGINE") != "api" or env.get("RB_RECHECK_JSON") or env.get("RB_TRANSCRIPT_OUT")):
+        return None
+    status = sh(["git", "status", "--porcelain"], cwd=home, check=False)
+    if status.returncode or status.stdout:
+        return None
+    paths = {"RB_REPO", "RB_DIFF", "RB_PR_JSON", "RB_PRIOR_JSON", *OUTPUTS}
+    identity = {
+        "mode": mode, "repo": str(repo.resolve()), "engine": str(home.resolve()), "revision": commit_sha(home, "HEAD"),
+        "env": {k: v for k, v in env.items() if k not in paths},
+        "inputs": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (run / "pr").iterdir()},
+        "wrapper": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    }
+    if env.get("RB_STATE_DIR"):
+        state = Path(env["RB_STATE_DIR"])
+        if state.is_symlink():
+            return None
+        snapshot = {}
+        try:
+            for path in state.rglob("*"):
+                if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                    return None
+                if path.is_file():
+                    digest = hashlib.sha256()
+                    with path.open("rb") as stream:
+                        for block in iter(lambda: stream.read(1024 * 1024), b""):
+                            digest.update(block)
+                    snapshot[str(path.relative_to(state))] = digest.hexdigest()
+        except OSError:
+            return None  # State changed during preparation. Run independently.
+        identity["state"] = snapshot
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+@contextmanager
+def active_review(key: str | None, run: Path):
+    """A follower must open the same locked file while the leader is working.
+
+    The leader unlinks before publishing to open descriptors. A fresh invocation
+    can never see the result, even after a crash leaves an unlocked file.
+    """
+    if not key:
+        yield None
+        return
+    import fcntl
+    marker = private_dir(CACHE_HOME / "active") / key
+    while True:
+        with marker.open("a+") as stream:
+            fd = stream.fileno()
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                note("waiting for an identical review already in progress")
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                stream.seek(0)
+                name = stream.read()
+                if not name or name in (".", "..") or Path(name).name != name or os.fstat(fd).st_nlink:
+                    raise Fail("shared review stopped without a result")
+                yield run.parent / name
+                return
+            if not os.fstat(fd).st_nlink:
+                continue  # publication raced lock acquisition; start a fresh review
+            stream.truncate(0)
+            try:
+                yield None
+            finally:
+                marker.unlink(missing_ok=True)
+            stream.write(run.name)
+            stream.flush()
+            return
+
+
+def public_env(env: dict[str, str]) -> dict:
+    """Keep the legacy shape, with explicit allowlists for metadata and settings."""
+    fields = {
+        "RB_NWO", "RB_PR_NUMBER", "RB_BASE", "RB_HEAD", "RB_AGENT", "RB_REPO", "RB_DIFF", "RB_PR_JSON",
+        "RB_PRIOR_JSON", "RB_ATTEMPT", "RB_MODEL_API", "RB_FALLBACK_API", "RB_STATE_DIR", "RB_SCHEDULER_DIR", *OUTPUTS,
+    }
+    fields.update(FALLBACK_SETTING_ENV.values())
+    fields.update("RB_CONFIG_" + key.upper() for key in EFFICIENCY_SETTINGS if key not in ("provider_limits", "pricing"))
+    fields.update("RB_CONFIG_SWARM_" + suffix for suffix in (
+        "SPLIT", "CHUNKS", "VOTES", "TASKS", "MERGE", "TARGET", "LIMIT", "PROVIDERS", "SORT",
+        "EFFORT", "REASONING_TOKENS", "CONTEXT", "EVIDENCE", "COPIES",
+    ))
+    result = {}
+    for key, value in env.items():
+        if key in fields:
+            result[key] = value
+        elif key in ("RB_MODEL_BASE_URL", "RB_FALLBACK_BASE_URL"):
+            result[key] = origin(value)
+        elif key.startswith("RB_CONFIG_"):
+            result[key] = "[configured]"
+    return result
 
 
 def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mode: str,
            repo: Path, base: str, head: str, number: int, pr_json: dict,
            sources: list[str] | None = None) -> int:
     home = engine_home()
+    configure_runtime(args, env, run, repo, mode)
+    public = public_env(env)
     if args.dry_run:
         say(f"  run directory {run}")
         say(f"  repo    {env['RB_REPO']}\n  base    {env['RB_BASE']}\n  head    {env['RB_HEAD']}"
@@ -1015,7 +1419,9 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
             falls_back = " (falls back only on a credential failure)" if len(sources or []) > 1 else ""
             say(f"  auth    {plan}{falls_back}")
         if env.get("RB_MODEL_BASE_URL"):
-            say(f"  model api {env['RB_MODEL_BASE_URL']} (key present)")
+            say(f"  model api {public['RB_MODEL_BASE_URL']} (key present)")
+        if env.get("REV_ENGINE_API_FALLBACKS"):
+            say(f"  api fallback: {len(json.loads(env['REV_ENGINE_API_FALLBACKS']))} same-model alternative(s)")
         if settings.get("engine") == "claude-code" and swarm_fallback_enabled(args):
             candidates = resolve_api_candidates(swarm_model_override(args), prefer_cheap=True)
             if candidates:
@@ -1025,12 +1431,28 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
                     + (f" ({len(candidates)} candidate(s))" if len(candidates) > 1 else ""))
             else:
                 say("  fallback when claude is exhausted: no cheap model endpoint found")
-        for key in sorted(k for k in env if k.startswith("RB_CONFIG_")):
-            say(f"  {key}={env[key]}")
+        for key in sorted(k for k in public if k.startswith("RB_CONFIG_") or k in ("RB_SCHEDULER_DIR", "RB_STATE_DIR")):
+            say(f"  {key}={public[key]}")
         if (run / "pr" / "prior.json").is_file():
             decided = len((load_json(run / "pr" / "prior.json") or {}).get("findings", []))
             say(f"  prior   {decided} earlier finding(s) carried in")
         return 0
+    key = invocation_key(home, run, repo, mode, env)
+    with active_review(key, run) as leader:
+        if leader:
+            record = load_json(leader / "run.json")
+            if not record:
+                raise Fail("no record for shared review")
+            meta = dict(record["meta"], coalesced=True)
+            shutil.rmtree(run)
+            run = leader
+        else:
+            meta = review_attempts(args, home, run, env, settings, mode, repo, base, head, number, sources)
+    return display(args, run, meta)
+
+
+def review_attempts(args, home, run, env, settings, mode, repo, base, head, number, sources) -> dict:
+    started = time.monotonic()
     if settings.get("engine") == "api":
         attempts = [("api", dict(env))]
     else:
@@ -1039,11 +1461,11 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
     code = 1
     for index, (source, source_env) in enumerate(attempts):
         log_name = "reviewer.log" if index == 0 else f"reviewer-{source}.log"
-        started = time.time()
-        code = run_reviewer(home, source_env, run, args.quiet, log_name=log_name)
-        seconds = time.time() - started
-        results.append({"source": source, "exit": code, "seconds": round(seconds, 1),
-                        "log": str(run / "logs" / log_name)})
+        result = run_attempt(home, source_env, run, args.quiet, source, index + 1, log_name)
+        results.append(result)
+        code = result["exit"]
+        if code == 130:
+            break
         if code == 0:
             if index:
                 note(f"the review came from the {AUTH_LABELS[source]}, after {index} failed attempt(s)")
@@ -1059,10 +1481,11 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
     swarm_env_used: dict[str, str] | None = None
     swarm_failure: str | None = None
     swarm_skipped: list[dict[str, str]] = []
+    preflights: list[dict] = []
     last = results[-1] if results else None
     preflight = os.environ.get("REV_ENGINE_PREFLIGHT", "on").strip().lower() not in ("0", "off", "false", "no")
     if (
-        code != 0
+        code not in (0, 130)
         and settings.get("engine") == "claude-code"
         and swarm_fallback_enabled(args)
         and last is not None
@@ -1076,33 +1499,26 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
             note(f"claude is exhausted; switching to the swarm on {candidates[0]['model']} via {candidates[0]['provider']}")
             for candidate_index, endpoint in enumerate(candidates[:4]):
                 if preflight:
-                    ready, why = endpoint_ready(endpoint)
+                    preflights.append({"source": "swarm"})
+                    ready, why = endpoint_ready(endpoint, preflights[-1])
                     if not ready:
                         note(f"skipping {endpoint['provider']} ({endpoint['model']}): {why}")
                         swarm_skipped.append({"provider": endpoint["provider"], "model": endpoint["model"], "reason": why})
                         continue
                 provider_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", endpoint["provider"]).strip("-") or "provider"
-                log_name = "reviewer-swarm.log" if candidate_index == 0 else f"reviewer-swarm-{provider_slug}.log"
+                log_name = "reviewer-swarm.log" if candidate_index == 0 else f"reviewer-swarm-{candidate_index}-{provider_slug}.log"
                 swarm_env = build_swarm_env(env, settings, endpoint, home)
-                started = time.time()
-                swarm_code = run_reviewer(home, swarm_env, run, args.quiet, log_name=log_name)
-                swarm_seconds = time.time() - started
-                results.append({
-                    "source": "swarm",
-                    "provider": endpoint["provider"],
-                    "model": endpoint["model"],
-                    "base_url": endpoint["base_url"],
-                    "exit": swarm_code,
-                    "seconds": round(swarm_seconds, 1),
-                    "log": str(run / "logs" / log_name),
-                })
-                if swarm_code == 0:
-                    code = 0
+                result = run_attempt(home, swarm_env, run, args.quiet, "swarm", len(results) + 1, log_name)
+                result.update(provider=endpoint["provider"], model=endpoint["model"], base_url=origin(endpoint["base_url"]))
+                results.append(result)
+                code = result["exit"]
+                if code == 130:
+                    break
+                if code == 0:
                     swarm_used = endpoint
                     swarm_env_used = swarm_env
                     note(f"the review came from the swarm on {endpoint['model']} via {endpoint['provider']}")
                     break
-                code = swarm_code
                 note(f"swarm fallback with {endpoint['model']} via {endpoint['provider']} failed")
             if swarm_used is None:
                 swarm_failure = (
@@ -1111,7 +1527,7 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
                     else "no cheap-model endpoint is usable right now"
                 )
 
-    total_seconds = round(sum(row["seconds"] for row in results), 1)
+    total_seconds = round(time.monotonic() - started, 3)
     swarm_rows = [row for row in results if row["source"] == "swarm"]
     meta = {
         "mode": mode,
@@ -1134,21 +1550,31 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
             "status": "ok" if swarm_used else "failed",
             "provider": swarm_used["provider"] if swarm_used else None,
             "model": swarm_used["model"] if swarm_used else None,
-            "base_url": swarm_used["base_url"] if swarm_used else None,
+            "base_url": origin(swarm_used["base_url"]) if swarm_used else None,
             "attempts": len(swarm_rows),
             "skipped": swarm_skipped,
             "error": None if swarm_used else swarm_failure,
         }
-    record = {"meta": meta, "settings": settings, "env": {k: v for k, v in env.items() if k.startswith("RB_")}}
+    meta["inference"] = write_report(run, meta, preflights)
+    public = public_env(env)
+    safe = {k: "[configured]" if public.get("RB_CONFIG_" + k.upper()) == "[configured]" else v
+            for k, v in settings.items()}
+    record = {"meta": meta, "settings": safe, "env": public}
     if swarm_env_used:
-        record["swarm_env"] = {k: v for k, v in swarm_env_used.items() if k.startswith("RB_")}
+        record["swarm_env"] = public_env(swarm_env_used)
     (run / "run.json").write_text(json.dumps(record, indent=2) + "\n")
-    shown, high = render(run, meta, args.json)
+    return meta
 
-    if code != 0:
-        logs = [row["log"] for row in results]
+
+def display(args, run: Path, meta: dict) -> int:
+    render(run, meta, args.json)
+    if not args.json:
+        render_report(args, meta)
+
+    if meta["exit"] != 0:
+        logs = [row["log"] for row in meta["attempts"]]
         note("the reviewer failed; log at " + ", ".join(logs))
-        return 1
+        return 130 if meta["exit"] == 130 else 1
     threshold = args.fail_on
     if threshold != "none":
         counts = {name: 0 for name in SEVERITIES}
@@ -1228,7 +1654,7 @@ def do_doctor(args) -> int:
     try:
         api_endpoint = resolve_api_endpoint(None)
         if api_endpoint:
-            say(f"  model api {api_endpoint['base_url']} — {api_endpoint['model']} via {api_endpoint['provider']} (key present)")
+            say(f"  model api {origin(api_endpoint['base_url'])} — {api_endpoint['model']} via {api_endpoint['provider']} (key present)")
         else:
             say("  model api absent (set RB_MODEL_BASE_URL and MODEL_API_KEY, or configure Hermes' model)")
         candidates = resolve_api_candidates(None, prefer_cheap=True)
@@ -1238,7 +1664,7 @@ def do_doctor(args) -> int:
         else:
             say("  swarm     no cheap-model endpoint for the claude-exhausted fallback")
     except Exception as error:
-        say(f"  api       could not resolve model endpoints: {error}")
+        say(f"  api       could not resolve model endpoints ({type(error).__name__})")
     say(f"  gh        {'present' if shutil.which('gh') else 'missing (pr mode needs it)'}")
     say(f"  cache     {CACHE_HOME}")
     return 0 if ok else 1
@@ -1278,6 +1704,21 @@ def add_common(parser: argparse.ArgumentParser) -> None:
                         help="review again when every seat proposed nothing (default on)")
     parser.add_argument("--swarm", action="store_true",
                         help="run the swarm prototype with cheap models (implies --engine api when --engine is auto)")
+    parser.add_argument("--profile", choices=PROFILES, help="opt in to an optimized API review profile")
+    parser.add_argument("--swarm-hedge", choices=["on", "off"], help="allow or disable speculative duplicate requests")
+    parser.add_argument("--swarm-concurrency", type=int, help="global limit on in-flight API requests")
+    parser.add_argument("--provider-concurrency", type=int, help="in-flight requests per endpoint")
+    parser.add_argument("--rpm", type=int, help="requests per minute per endpoint")
+    parser.add_argument("--tpm", type=int, help="tokens per minute per endpoint")
+    parser.add_argument("--cache-aware", action="store_true", help="schedule related requests together")
+    parser.add_argument("--scheduler-dir", type=Path, help="shared scheduler directory (default: cache/scheduler)")
+    parser.add_argument("--incremental", action="store_true", help="experimental reuse across reviews, implies balanced")
+    parser.add_argument("--full-review", action="store_true", help="force a fresh review, including when another is running")
+    parser.add_argument("--state-dir", type=Path, help="private incremental state root (default: cache/state)")
+    parser.add_argument("--api-fallback", choices=["off", "same-model"], default="off",
+                        help="retry affected chat requests on configured same-model alternatives (default off)")
+    parser.add_argument("--token-report", action="store_true", help="show token totals and cache hit rate")
+    parser.add_argument("--cost-report", action="store_true", help="show estimated and actual cost")
     parser.add_argument("--swarm-fallback", choices=["auto", "off"], default=None,
                         help="when claude is exhausted, run a swarm on a cheap Hermes model (default auto)")
     parser.add_argument("--swarm-model", help="cheap model for the claude-exhausted swarm fallback "
@@ -1336,14 +1777,43 @@ def settings_from(args) -> dict[str, str]:
         settings["max_turns"] = args.max_turns
     if args.swarm:
         settings["swarm"] = "on"
+    configured = local_credentials()
+    for key in EFFICIENCY_SETTINGS:
+        value = getattr(args, key, None)
+        name = "RB_CONFIG_" + key.upper()
+        if isinstance(value, bool):
+            value = "on" if value else None
+        if value is None:
+            value = os.environ.get(name, configured.get(name))
+        if value is not None:
+            settings[key] = str(value).strip()
     for item in args.set:
         if "=" not in item:
-            raise Fail(f"--set wants KEY=VALUE, got {item}")
+            raise Fail("--set wants KEY=VALUE")
         key, value = item.split("=", 1)
         key = key.strip().lower().removeprefix("rb_config_")
         if key not in names:
             raise Fail(f"unknown setting {key}; known: {', '.join(sorted(names))}")
         settings[key] = value
+    if settings.get("incremental") == "on":
+        settings.setdefault("profile", "balanced")
+        if settings.get("swarm") != "on":
+            raise Fail("--incremental needs --swarm")
+    if args.full_review or settings.get("full_review") == "on":
+        settings.update(full_review="on", incremental="off")
+    optimized = any(key in settings for key in EFFICIENCY_SETTINGS)
+    if (optimized or args.api_fallback != "off" or args.scheduler_dir or args.state_dir) and not optimized_engine(home):
+        raise Fail("these options need the optimized engine; use install-engine and --pinned-engine")
+    if settings.get("profile") is not None and settings["profile"] not in PROFILES:
+        raise Fail("unknown profile")
+    if settings["engine"] != "api" and (settings.get("profile") or args.api_fallback != "off"):
+        raise Fail("profiles and same-model fallback require --engine api (or --swarm with automatic selection)")
+    for key in LIMITS:
+        if key in settings and not re.fullmatch(r"[1-9][0-9]*", settings[key]):
+            raise Fail(f"--{key.replace('_', '-')} needs a positive integer")
+    for key in ("incremental", "full_review", "swarm_hedge", "cache_aware"):
+        if key in settings and settings[key] not in ("on", "off"):
+            raise Fail(f"RB_CONFIG_{key.upper()} must be on or off")
     if settings.get("swarm") == "on" and settings["engine"] == "claude-code":
         raise Fail("RB_CONFIG_ENGINE=claude-code does not support the swarm; pass --engine api")
     if settings["engine"] == "claude-code":
@@ -1378,7 +1848,9 @@ def main(argv: list[str]) -> int:
         description="Run the RevEngine reviewer locally on a branch or a pull request.",
         epilog="See %(prog)s <mode> --help for the review settings.",
     )
+    parser.add_argument("--pinned-engine", action="store_true", help="use the isolated, pinned fork for this command")
     subs = parser.add_subparsers(dest="command", required=True)
+    subs.add_parser("install-engine", help="fetch the pinned fork into the cache without changing the default engine")
 
     branch = subs.add_parser("branch", help="review the committed diff of the current branch (pre-PR)")
     add_common(branch)
@@ -1392,10 +1864,14 @@ def main(argv: list[str]) -> int:
 
     args = parser.parse_args(argv)
 
-    if args.command == "doctor":
-        return do_doctor(args)
-
     try:
+        if args.command == "install-engine":
+            say(str(pinned_engine(install=True)))
+            return 0
+        if args.pinned_engine:
+            os.environ["REV_ENGINE_HOME"] = str(pinned_engine())
+        if args.command == "doctor":
+            return do_doctor(args)
         settings = settings_from(args)
         if args.command == "branch":
             return do_branch(args, settings)
@@ -1403,10 +1879,14 @@ def main(argv: list[str]) -> int:
     except Fail as error:
         note(str(error))
         return 2
+    except OSError as error:
+        note(error.strerror or type(error).__name__)
+        return 2
     except KeyboardInterrupt:
         note("interrupted")
         return 130
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     sys.exit(main(sys.argv[1:]))

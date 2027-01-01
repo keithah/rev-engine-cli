@@ -26,6 +26,29 @@ new upstream settings can be passed with `--set` before the wrapper learns them.
 `gh`, and the model API used for `--engine api` and the cheap-model fallback.
 Override locations with `REV_ENGINE_HOME`, `REV_ENGINE_CACHE` and `HERMES_HOME`.
 
+### Try the pinned fork
+
+The default engine remains your existing checkout. The optional installer fetches
+the exact commit in `ENGINE_PIN` from the [fork](https://github.com/keithah/rev-engine)
+into `$REV_ENGINE_CACHE/engines/<commit>` (normally under `~/.cache/rev-engine`).
+It checks out a detached revision and leaves your engine, credentials and shell
+configuration alone. The flag goes **before** the subcommand.
+
+```sh
+rev-engine install-engine
+rev-engine --pinned-engine branch --swarm --profile balanced --dry-run
+rev-engine --pinned-engine branch --swarm --profile balanced --token-report --cost-report
+```
+
+To migrate, compare a full balanced review with the usual review of the same
+commit before trying economy or incremental mode. Use `--dry-run` first to check
+the model and endpoint. For local engine development, set `REV_ENGINE_HOME` to
+a separate checkout instead. To roll back, omit `--pinned-engine` and any
+optimization flags or environment settings. The original installation needs no
+repair. To update the pin, synchronize upstream in a development checkout, run
+the engine checks and wrapper tests, then change `ENGINE_PIN` to the reviewed
+40-character commit and rerun `install-engine`. Earlier pins stay isolated.
+
 ### Credentials
 
 Each review tries the saved setup token first, then falls back to the login the
@@ -112,6 +135,103 @@ rev-engine branch --repo . --swarm-fallback auto --swarm-model deepseek/deepseek
 Exit codes: `0` review produced, `1` reviewer failed, `2` usage or setup error,
 `3` findings reached `--fail-on`.
 
+### API profiles and limits
+
+Profiles are experimental. Use `--swarm` with the default engine selection, or
+select `--engine api` explicitly. A profile cannot silently switch a Claude
+review to an API. The swarm keeps its specialized reviewers, whole-change
+analysis and verification. The wrapper treats a profiled swarm with missing or
+incomplete coverage as a failed review.
+
+| Profile | Swarm behavior |
+|---|---|
+| Omitted | Existing engine defaults |
+| `balanced` | Shared prompt prefixes, structured completion checks and the usual second looks and hedges |
+| `maximum-quality` | Keeps all independent passes and the same conservative defaults as balanced |
+| `economy` | Uses conditional second looks and disables speculative duplicate calls by default |
+
+For a provider limited to five requests, start with a global limit of five and
+set any lower per-provider limits. Leave room for slow calls in the time budget.
+Concurrency limits queue work. They do not request fewer reviewers.
+
+```sh
+rev-engine --pinned-engine branch --swarm --profile economy \
+  --model deepseek/deepseek-v4.1-flash --swarm-concurrency 5 \
+  --provider-concurrency 5 --cache-aware --swarm-hedge off \
+  --token-report --cost-report
+```
+
+| Flag | Setting | Use |
+|---|---|---|
+| `--profile` | `RB_CONFIG_PROFILE` | Enable a profile |
+| `--swarm-concurrency N` | `RB_CONFIG_SWARM_CONCURRENCY` | Global in-flight cap |
+| `--provider-concurrency N` | `RB_CONFIG_PROVIDER_CONCURRENCY` | In-flight cap per endpoint |
+| `--rpm N`, `--tpm N` | `RB_CONFIG_RPM`, `RB_CONFIG_TPM` | Per-endpoint minute limits |
+| `--cache-aware` | `RB_CONFIG_CACHE_AWARE` | Group real calls by shared prefix |
+| `--swarm-hedge on\|off` | `RB_CONFIG_SWARM_HEDGE` | Override speculative requests |
+| `--scheduler-dir PATH` | `RB_SCHEDULER_DIR` | Share limits across invocations, defaults to the cache's `scheduler/` |
+| `--incremental` | `RB_CONFIG_INCREMENTAL` | Opt in to experimental incremental swarm reviews, implies balanced unless another profile is selected |
+| `--state-dir PATH` | `RB_STATE_DIR` | Private state root, defaults to the cache's `state/` |
+| `--full-review` | `RB_CONFIG_FULL_REVIEW` | Override incremental reuse and always run separately |
+
+Use positive integers for caps. Set `RB_CONFIG_PROVIDER_LIMITS` to a JSON object
+such as `{"https://inference.example":{"concurrency":5,"rpm":60,"tpm":1000000}}`
+for different limits by origin. Use the same scheduler directory and limits
+across concurrent commands. State and scheduler directories must be private
+(mode 0700), owned by you and outside the reviewed tree. The state root is
+partitioned by local repository, mode and branch or PR.
+
+Only concurrent, matching incremental API reviews with a clean engine checkout
+can share a run. The wrapper checks the engine revision, effective environment
+including credentials, PR text, prior decisions, diff and state fingerprint.
+It uses a local POSIX file lock. A follower reads the same run and applies its
+own output and `--fail-on` options. It reports `meta.coalesced` in JSON. A
+subsequent invocation starts a new review even at the same head. Compare
+`--incremental` against `--incremental --full-review` before relying on reuse.
+
+#### Optional same-model failover
+
+Only enable `--api-fallback same-model` when each alternative may receive the
+review prompts, diff and source. For a single chat model, this passes at most
+three distinct alternatives to the engine, which can retry an affected request
+without restarting the swarm. It sends no test completions. The default is off.
+Names must match exactly, including the model namespace. A short model alias
+does not match a qualified name.
+
+The wrapper uses explicitly named models in Hermes' configured endpoints, or
+you can supply a private `REV_ENGINE_API_FALLBACKS` JSON array of objects with
+`base_url`, `api_key` and `model` in the environment or the wrapper's private
+`env` file. Keep literal keys out of shell history. This list replaces discovery.
+Use HTTPS and keep credentials out of URLs. The older `--swarm-fallback` option
+still controls the separate Claude-exhaustion behavior.
+
+#### Reports and local checks
+
+`--token-report` and `--cost-report` work with either engine. `--json` always
+produces a single JSON document, with totals under `meta.inference` and the
+original `usage` field for the successful attempt. Each private run preserves
+its attempt directories, including failures, and promotes only successful
+review artifacts to `out/`. The combined `out/inference.json` and
+`out/inference.csv` include requests from failed attempts and any legacy
+preflight. Per-attempt paths and summaries are in `run.json` under `meta.attempts`.
+Count a shared run directory once when comparing total spend.
+
+For pricing, set `RB_CONFIG_PRICING` to a JSON object keyed by model or
+`origin/model`. For example, the **illustrative** entry
+`{"org/model":{"input":1,"cached":0.1,"output":2,"write":1,"allowance":1000000}}`
+uses USD per million tokens and an allowance in tokens. Check rates with your
+provider. Cache hit rates use total cached input divided by total input.
+Cost per confirmed finding uses actual cost when available and otherwise
+the estimate. Missing usage stays unknown. Older engines may supply only
+aggregate usage. Avoid publishing the cache, which includes private diffs
+and review artifacts.
+
+Offline regression tests require Git and the Python standard library only.
+
+```sh
+python3 -B -m unittest discover -s tests
+```
+
 ### Modes
 
 | Mode | Reviews | Tree |
@@ -184,7 +304,7 @@ comparison is findings neither Steward nor CodeRabbit raised.
 The reviewer reads the project's rules from the base revision, so a branch cannot
 rewrite the rules it is reviewed against. Findings, ranked details, the fit
 verdict, what the reviewer read, and the reviewer's log are kept per run under
-`~/.cache/rev-engine/runs/<timestamp>-<mode>-<repo>-<sha>/`.
+`~/.cache/rev-engine/runs/<timestamp>-<mode>-<repo>-<sha>-<unique>/`.
 
 ## Limits
 

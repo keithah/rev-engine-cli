@@ -1,0 +1,18 @@
+# Changelog
+
+## Unreleased
+
+- Added an isolated installer for a pinned RevEngine fork. Existing checkouts
+  and default engine selection stay unchanged.
+- Added opt-in API profiles, global and per-endpoint limits, cache-aware
+  scheduling, explicit same-model request fallback and incremental review
+  with a forced full-review override.
+- Matching concurrent incremental invocations can share a running review.
+  Completed runs never satisfy a new invocation.
+- Isolated review outputs and PR worktrees per attempt or invocation.
+  Failed attempts contribute to JSON and CSV usage reports. Only successful
+  review artifacts appear at the existing output paths.
+- Restricted access to new run data and kept credentials, endpoint paths and
+  custom request bodies out of run metadata.
+- Added offline tests covering failure handling, coverage, concurrency,
+  credential changes, reports, installation and rollback.
