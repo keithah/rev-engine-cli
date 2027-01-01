@@ -156,8 +156,11 @@ a second profiled swarm. Missing coverage, malformed output or a failed
 swarm aborts the review. Reports include failed Claude and swarm attempts.
 
 This flag requires Claude Code as the primary engine, enabled swarm fallback
-and a configured API endpoint. Use `--swarm` and `--profile` for a direct API
-swarm. Omit `--swarm-fallback-profile` to retain the existing fallback behavior.
+and a configured API endpoint. If you configured the engine's own
+`RB_CONFIG_FALLBACK`, pass `--set fallback=off` for this run. The wrapper
+rejects an active engine fallback because it could bypass swarm coverage
+checks. Omit `--swarm-fallback-profile` to retain the existing fallback
+behavior. Use `--swarm` and `--profile` for a direct API swarm.
 
 RevEngine itself is Apache-2.0, copyright Laude Institute. This repository is
 only the local runner; it contains none of their code.
@@ -274,9 +277,11 @@ JSON. Count a shared run directory once when comparing total spend.
 
 To save model conversations for replay, set `RB_TRANSCRIPT_OUT` in the shell
 or private `env` file. Use a dedicated file in an existing directory outside
-the reviewed repository. Relative paths start at the engine checkout. A
-successful review replaces the file atomically with mode 0600. Failed attempts
-leave it alone. Transcripts can contain source code, so keep them private.
+the reviewed repository. Relative paths start at the engine checkout.
+With `--pinned-engine`, the destination must resolve outside that checkout
+so the next run still sees a clean tree. A successful review replaces the
+file atomically with mode 0600. Failed attempts leave it alone. Transcripts
+can contain source code, so keep them private.
 
 For pricing, set `RB_CONFIG_PRICING` to a JSON object keyed by model or
 `origin/model`. For example, the **illustrative** entry

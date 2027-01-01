@@ -56,7 +56,7 @@ from typing import NamedTuple
 
 DEFAULT_ENGINE_HOME = Path.home() / "work" / "rev-engine"
 CACHE_HOME = Path(os.environ.get("REV_ENGINE_CACHE", Path.home() / ".cache" / "rev-engine")).expanduser().absolute()
-ENGINE_PIN = "0bf0e76fc77c17eb3d4ca4af408550c28997079c"
+ENGINE_PIN = "94678a2fc1eb1c8c48edf7b2263fd88fe23cc142"
 ENGINE_FORK = "https://github.com/keithah/rev-engine.git"
 PROFILES = ("balanced", "economy", "maximum-quality")
 LIMITS = ("swarm_concurrency", "provider_concurrency", "rpm", "tpm")
@@ -800,12 +800,16 @@ def configure_runtime(args, env: dict, run: Path, repo: Path, mode: str) -> None
 # --------------------------------------------------------------------------- #
 
 
+def pinned_path() -> Path:
+    return CACHE_HOME / "engines" / ENGINE_PIN
+
+
 def pinned_engine(install: bool = False) -> Path:
     """Keep the fork alongside any existing checkout. Never update one in place."""
     if not re.fullmatch(r"[a-f0-9]{40}", ENGINE_PIN):
         raise Fail("this build does not yet specify an engine commit")
-    root = CACHE_HOME / "engines"
-    target = root / ENGINE_PIN
+    target = pinned_path()
+    root = target.parent
     if install and not target.exists():
         private_dir(root)
         with tempfile.TemporaryDirectory(dir=root) as staging:
@@ -1335,6 +1339,7 @@ def prepare_swarm(args, home, run, env, settings, repo, mode) -> SwarmPlan:
     # Hermes can name any environment variable as a provider key. Strip aliases
     # too, leaving only MODEL_API_KEY and the explicitly selected alternatives.
     secrets = {candidate["api_key"].strip() for candidate in candidates}
+    secrets.add(env.get("FALLBACK_API_KEY", "").strip())
     try:
         alternatives = json.loads(env.get("REV_ENGINE_API_FALLBACKS", "[]"))
     except ValueError:
@@ -1343,9 +1348,10 @@ def prepare_swarm(args, home, run, env, settings, repo, mode) -> SwarmPlan:
         secrets.update(item["api_key"].strip() for item in alternatives
                        if isinstance(item, dict) and isinstance(item.get("api_key"), str))
     secrets.discard("")
+    api_fields = {"MODEL_API_KEY", "REV_ENGINE_API_FALLBACKS", "OPENROUTER_API_KEY",
+                  "RB_CONFIG_FALLBACK", "FALLBACK_API_KEY"}
     for name, value in list(env.items()):
-        if (name.startswith("RB_MODEL_") or name in ("MODEL_API_KEY", "REV_ENGINE_API_FALLBACKS", "OPENROUTER_API_KEY")
-                or value.strip() in secrets):
+        if name.startswith(("RB_MODEL_", "RB_FALLBACK_")) or name in api_fields or value.strip() in secrets:
             del env[name]
     for name, value in list(swarm.items()):
         if (name in ("ANTHROPIC_AUTH_TOKEN", "FALLBACK_API_KEY", "OPENROUTER_API_KEY")
@@ -1369,6 +1375,9 @@ def transcript_destination(home: Path, env: dict, run: Path, repo: Path | None =
         raise Fail("RB_TRANSCRIPT_OUT must name a regular file in an existing directory")
     if target.is_relative_to(run.resolve()):
         raise Fail("RB_TRANSCRIPT_OUT must be separate from the run's inputs and outputs")
+    engine = home.resolve()
+    if target.is_relative_to(engine) and engine == pinned_path().resolve():
+        raise Fail("RB_TRANSCRIPT_OUT must live outside the pinned engine checkout")
     if env.get("RB_CONFIG_INCREMENTAL") == "on":
         # A PR's temporary worktree and the repository it came from are both protected.
         requested = Path(os.path.abspath(path))
@@ -1955,8 +1964,13 @@ def settings_from(args) -> dict[str, str]:
         raise Fail("these options need the optimized engine; use install-engine and --pinned-engine")
     if settings.get("profile") is not None and settings["profile"] not in PROFILES:
         raise Fail("unknown profile")
-    if args.swarm_fallback_profile and (settings["engine"] != "claude-code" or not swarm_fallback_enabled(args)):
-        raise Fail("--swarm-fallback-profile requires Claude Code with --swarm-fallback auto")
+    if args.swarm_fallback_profile:
+        if settings["engine"] != "claude-code" or not swarm_fallback_enabled(args):
+            raise Fail("--swarm-fallback-profile requires Claude Code with --swarm-fallback auto")
+        # A per-pass engine fallback can hide Claude credential failures from the wrapper.
+        fallback = os.environ.get("RB_CONFIG_FALLBACK", configured.get("RB_CONFIG_FALLBACK", ""))
+        if (settings.get("fallback") or fallback).strip() not in ("", "off"):
+            raise Fail("--swarm-fallback-profile requires RB_CONFIG_FALLBACK=off or unset")
     if settings["engine"] != "api" and settings.get("profile"):
         raise Fail("--profile requires --engine api (or --swarm with automatic selection)")
     if settings["engine"] != "api" and args.api_fallback != "off" and not args.swarm_fallback_profile:

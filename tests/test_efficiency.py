@@ -37,11 +37,13 @@ ids = [item["model"] for item in json.loads(env.get("REV_ENGINE_API_FALLBACKS", 
 api_fields = ("REV_ENGINE_API_FALLBACKS", "MODEL_API_KEY", "RB_MODEL_BASE_URL",
               "RB_MODEL_EXTRA_BODY", "OPENROUTER_API_KEY", "CUSTOM_ACCESS",
               "RB_API_KEY", "RB_MODEL_ALIAS", "RB_CONFIG_EFFORT")
+fallback_fields = ("RB_CONFIG_FALLBACK", "FALLBACK_API_KEY", "LEGACY_ACCESS")
 with open(env["CALLS"], "a") as f:
     f.write(json.dumps({"alternatives": ids, "engine": env["RB_CONFIG_ENGINE"],
                         "model": env["RB_CONFIG_MODEL"], "verifier": env.get("RB_CONFIG_VERIFIER"),
                         "profile": env.get("RB_CONFIG_PROFILE"), "swarm": env.get("RB_CONFIG_SWARM"),
                         "api_fields": sorted(key for key in api_fields if key in env),
+                        "fallback_fields": sorted(k for k in env if k in fallback_fields or k.startswith("RB_FALLBACK_")),
                         "selected_primary": env.get("MODEL_API_KEY") == "model-secret",
                         "output": env["RB_OUT"], "has_token": bool(env.get("CLAUDE_CODE_OAUTH_TOKEN"))}) + "\n")
 if scenario == "pause":
@@ -332,6 +334,28 @@ class WrapperTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaisesRegex(cli.Fail, "RB_TRANSCRIPT_OUT"):
                 cli.transcript_destination(self.engine, {**env, "RB_TRANSCRIPT_OUT": str(path)}, run, self.repo)
 
+    def test_pinned_transcript_must_resolve_outside_the_checkout_before_review(self):
+        pin = self.git(self.engine, "rev-parse", "HEAD")
+        with patch.multiple(cli, ENGINE_PIN=pin, ENGINE_FORK=self.engine.as_uri(), CACHE_HOME=self.cache,
+                            CONFIG_HOME=self.config, HERMES_HOME=self.root / ".hermes", _NODE_BIN=None), \
+                patch.dict(os.environ, self.env, clear=True):
+            installed = cli.pinned_engine(install=True)
+            alias = self.root / "alias"
+            alias.symlink_to(installed)
+            args = ["--pinned-engine", "branch", "--repo", str(self.repo), "--engine", "api"]
+            for dst in ("review.json", installed / "file", alias / "src/review.json"):
+                with self.subTest(destination=dst), redirect_stderr(io.StringIO()) as errors:
+                    os.environ["RB_TRANSCRIPT_OUT"] = str(dst)
+                    self.assertEqual(cli.main(args), 2)
+                    self.assertIn("RB_TRANSCRIPT_OUT", errors.getvalue())
+                    self.assertFalse(self.calls.exists())
+            target = self.root / "review.json"
+            os.environ["RB_TRANSCRIPT_OUT"] = str(target)
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(args), 0)
+            self.assertEqual(json.loads(target.read_text()), {"attempt": "successful"})
+            self.assertEqual(cli.pinned_engine(), installed)
+
     def test_zero_calls_do_not_hide_usage_but_unknown_calls_do(self):
         (self.root / "out").mkdir()
         login = self.root / "login"
@@ -426,6 +450,45 @@ class WrapperTests(unittest.TestCase):
         self.assertTrue(swarm["selected_primary"])
         run = Path(json.loads(result.stdout)["meta"]["run_dir"])
         self.assertNotIn("-secret", (run / "run.json").read_text())
+
+    def test_profile_rejects_active_engine_fallback_before_any_calls(self):
+        self.claude_and_swarm()
+        self.executable("gh", "raise SystemExit('unexpected PR lookup')")
+        args = ("--login-only", "--swarm-fallback-profile", "economy")
+        (self.config / "env").write_text("RB_CONFIG_FALLBACK=private-model\n")
+        for shell, extra, mode in [
+            (None, (), ("branch",)),
+            (" exported-model ", (), ("pr", "1")),
+            ("off", ("--set", "fallback=other-model"), ("branch",)),
+        ]:
+            with self.subTest(shell=shell, extra=extra):
+                if shell is not None:
+                    self.env["RB_CONFIG_FALLBACK"] = shell
+                result = self.invoke(*args, *extra, mode=mode, expect=2)
+                self.assertIn("RB_CONFIG_FALLBACK", result.stderr)
+                self.assertIn("--swarm-fallback-profile", result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_profile_strips_disabled_fallback_credentials_and_keeps_legacy_behavior(self):
+        self.claude_and_swarm()
+        (self.config / "env").write_text(
+            "RB_CONFIG_FALLBACK=private-model\nFALLBACK_API_KEY=legacy-secret\n"
+            "RB_FALLBACK_BASE_URL=https://legacy.example.test\n"
+        )
+        self.env.update(LEGACY_ACCESS="legacy-secret", RB_FALLBACK_EXTRA_BODY='{"auth":"extra-secret"}')
+        self.invoke("--login-only")
+        self.assertEqual(self.records()[0]["fallback_fields"], [
+            "FALLBACK_API_KEY", "LEGACY_ACCESS", "RB_CONFIG_FALLBACK", "RB_FALLBACK_BASE_URL", "RB_FALLBACK_EXTRA_BODY",
+        ])
+        self.env["SCENARIO"] = "exhausted-fallback"
+        args = ("--login-only", "--swarm-fallback-profile", "economy", "--api-fallback", "same-model")
+        self.invoke(*args, "--set", "fallback=off")
+        self.env["RB_CONFIG_FALLBACK"] = " off "
+        self.invoke(*args)
+        attempts = self.records()[1:]
+        self.assertEqual([row["engine"] for row in attempts], ["claude-code", "api"] * 2)
+        for row in attempts:
+            self.assertEqual(row["fallback_fields"], [])
 
     def test_profile_never_restarts_a_failed_or_incomplete_swarm(self):
         self.claude_and_swarm()

@@ -33,3 +33,6 @@
   The reviewer keeps its focus and alternatives match the underlying model.
 - Restored `RB_TRANSCRIPT_OUT` for successful reviews. Failed attempts stay
   isolated and only validated output replaces the private transcript.
+- Rejected active `RB_CONFIG_FALLBACK` settings with `--swarm-fallback-profile`
+  and removed unused engine fallback credentials from both attempts.
+- Prevented transcripts from changing the pinned engine checkout.
