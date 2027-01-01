@@ -123,10 +123,10 @@ class IntegrationTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_port}"
 
-    def review(self, *args, expect=0, pinned=False):
+    def review(self, *args, expect=0, pinned=False, model=MODEL):
         command = [str(CLI), "--pinned-engine"] if pinned else [str(CLI)]
         result = subprocess.run([
-            *command, "branch", "--repo", str(self.repo), "--base", "main", "--swarm", "--model", MODEL,
+            *command, "branch", "--repo", str(self.repo), "--base", "main", "--swarm", "--model", model,
             "--swarm-concurrency", "5", "--provider-concurrency", "3", "--swarm-hedge", "off",
             "--cache-aware", "--time-budget", "60", "--token-report", "--cost-report", "--json", *args,
         ], cwd=self.root, env=self.env, text=True, capture_output=True, timeout=30)
@@ -147,7 +147,13 @@ class IntegrationTests(unittest.TestCase):
 
     def test_only_failed_request_moves_and_all_usage_counts(self):
         self.fail_first = 502
-        output, run = self.review("--profile", "economy", "--api-fallback", "same-model", "--fail-on", "high", expect=3)
+        transcript = self.root / "review.json"
+        self.env["RB_TRANSCRIPT_OUT"] = str(transcript)
+        output, run = self.review("--profile", "economy", "--api-fallback", "same-model", "--fail-on", "high",
+                                  model=MODEL + "@tests", expect=3)
+        self.assertEqual(transcript.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(transcript.read_text())["head"], output["meta"]["head"])
+        self.assertEqual(transcript.read_bytes(), (run / "out/transcript.json").read_bytes())
         self.assertEqual(len(output["findings"]), 1)
         self.assertEqual(output["findings"][0]["confirmed"], 3)
         summary = output["meta"]["inference"]

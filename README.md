@@ -248,7 +248,8 @@ review prompts, diff and source. For a single chat model, this passes at most
 three distinct alternatives to the engine, which can retry an affected request
 without restarting the swarm. It sends no test completions. The default is off.
 Names must match exactly, including the model namespace. A short model alias
-does not match a qualified name.
+does not match a qualified name. For a focused seat such as `org/model@tests`,
+configure alternatives for `org/model`. The reviewer keeps its focus.
 
 The wrapper uses explicitly named models in Hermes' configured endpoints, or
 you can supply a private `REV_ENGINE_API_FALLBACKS` JSON array of objects with
@@ -270,6 +271,12 @@ For grouped usage, fallback costs and subscription allowances, read each
 optimized engine's `inference.json` under its attempt's `output` directory.
 With one attempt and no preflight these breakdowns also appear in the combined
 JSON. Count a shared run directory once when comparing total spend.
+
+To save model conversations for replay, set `RB_TRANSCRIPT_OUT` in the shell
+or private `env` file. Use a dedicated file in an existing directory outside
+the reviewed repository. Relative paths start at the engine checkout. A
+successful review replaces the file atomically with mode 0600. Failed attempts
+leave it alone. Transcripts can contain source code, so keep them private.
 
 For pricing, set `RB_CONFIG_PRICING` to a JSON object keyed by model or
 `origin/model`. For example, the **illustrative** entry

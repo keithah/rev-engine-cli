@@ -56,7 +56,7 @@ from typing import NamedTuple
 
 DEFAULT_ENGINE_HOME = Path.home() / "work" / "rev-engine"
 CACHE_HOME = Path(os.environ.get("REV_ENGINE_CACHE", Path.home() / ".cache" / "rev-engine")).expanduser().absolute()
-ENGINE_PIN = "2231ab1a2e0060c4ceeb60149b6e4433c7c5b5ad"
+ENGINE_PIN = "0bf0e76fc77c17eb3d4ca4af408550c28997079c"
 ENGINE_FORK = "https://github.com/keithah/rev-engine.git"
 PROFILES = ("balanced", "economy", "maximum-quality")
 LIMITS = ("swarm_concurrency", "provider_concurrency", "rpm", "tpm")
@@ -640,8 +640,10 @@ def origin(url: str) -> str:
 
 def configure_api_fallback(env: dict[str, str], raw: str | None) -> None:
     """Only the engine can retry a single job without also restarting completed jobs."""
-    model = env["RB_CONFIG_MODEL"]
-    if env.get("RB_MODEL_API", "chat").strip() != "chat" or "," in model:
+    # Like seatsOf in the engine, keep the focus on the seat but match the wire model.
+    seat = env["RB_CONFIG_MODEL"].strip()
+    model = seat.rsplit("@", 1)[0]
+    if env.get("RB_MODEL_API", "chat").strip() != "chat" or "," in seat or not model:
         raise Fail("--api-fallback same-model requires one explicit model on the chat protocol")
     if raw:
         try:
@@ -724,11 +726,12 @@ def endpoint_ready(endpoint: dict[str, str], row: dict, timeout: float = 15.0) -
 def build_env(run: Path, *, nwo: str, number: int, base: str, head: str, repo: Path, settings: dict[str, str],
               setup_token: bool = False, setting_env: dict[str, str] | None = None) -> dict[str, str]:
     names = setting_env or available_settings(engine_home())
-    # Exported endpoint settings and RB_CONFIG_* settings survive the RB_* scrub.
+    # Only explicit settings and the optional transcript destination survive the RB_* scrub.
     passthrough = {
         key: value
         for key, value in os.environ.items()
-        if key in ENDPOINT_ENV_NAMES or (key.startswith("RB_CONFIG_") and key.removeprefix("RB_CONFIG_").lower() in names)
+        if key in ENDPOINT_ENV_NAMES or key == "RB_TRANSCRIPT_OUT"
+        or (key.startswith("RB_CONFIG_") and key.removeprefix("RB_CONFIG_").lower() in names)
     }
     env = {key: value for key, value in os.environ.items() if not key.startswith("RB_")}
     env.update(local_credentials(setup_token))
@@ -1355,12 +1358,48 @@ OUTPUTS = {"RB_OUT": "findings.json", "RB_DETAILS_OUT": "details.json",
            "RB_CONTEXT_OUT": "context.json", "RB_INFERENCE_OUT": "inference.json"}
 
 
-def run_attempt(home: Path, env: dict, run: Path, quiet: bool, source: str, index: int, log_name: str) -> dict:
+def transcript_destination(home: Path, env: dict, run: Path, repo: Path | None = None) -> Path:
+    """Resolve as the engine would, without redirecting private data through a file symlink."""
+    path = home / env["RB_TRANSCRIPT_OUT"].strip()
+    try:
+        target = path.parent.resolve(strict=True) / path.name
+    except (OSError, RuntimeError):
+        raise Fail("RB_TRANSCRIPT_OUT needs an existing, accessible parent directory") from None
+    if not target.parent.is_dir() or target.is_symlink() or (target.exists() and not target.is_file()):
+        raise Fail("RB_TRANSCRIPT_OUT must name a regular file in an existing directory")
+    if target.is_relative_to(run.resolve()):
+        raise Fail("RB_TRANSCRIPT_OUT must be separate from the run's inputs and outputs")
+    if env.get("RB_CONFIG_INCREMENTAL") == "on":
+        # A PR's temporary worktree and the repository it came from are both protected.
+        requested = Path(os.path.abspath(path))
+        for tree in (Path(env["RB_REPO"]), repo):
+            if tree and (target.is_relative_to(tree.resolve()) or requested.is_relative_to(tree.resolve())):
+                raise Fail("RB_TRANSCRIPT_OUT must live outside the repository being reviewed")
+    return target
+
+
+def publish_transcript(source: Path, target: Path) -> None:
+    """Replace a prior transcript only after the new private file has been written in full."""
+    if source.is_symlink() or not source.is_file():
+        raise Fail("reviewer did not produce a regular transcript file")
+    with source.open("rb") as original:
+        temp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+        try:
+            with temp:
+                shutil.copyfileobj(original, temp)
+            os.replace(temp.name, target)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+
+
+def run_attempt(home: Path, env: dict, run: Path, quiet: bool, source: str, index: int, log_name: str,
+                repo: Path | None = None) -> dict:
     directory = run / "attempts" / f"{index:02}-{source}"
     directory.mkdir(mode=0o700)
     paths = {key: str(directory / filename) for key, filename in OUTPUTS.items()}
-    if env.get("RB_TRANSCRIPT_OUT"):
+    if env.get("RB_TRANSCRIPT_OUT", "").strip():
         paths["RB_TRANSCRIPT_OUT"] = str(directory / "transcript.json")
+    publication_failed = False
     started = time.monotonic()
     try:
         code = run_reviewer(home, {**env, **paths}, run, quiet, log_name=log_name)
@@ -1386,9 +1425,19 @@ def run_attempt(home: Path, env: dict, run: Path, quiet: bool, source: str, inde
         elif require_coverage and not complete:
             note("reviewer did not report complete coverage and valid attempts")
             code = 1
-        else:
+        elif "RB_TRANSCRIPT_OUT" in paths:
+            try:
+                target = transcript_destination(home, env, run, repo)
+                publish_transcript(directory / "transcript.json", target)
+            except (Fail, OSError) as error:
+                reason = error.strerror if isinstance(error, OSError) else str(error)
+                note(f"could not publish RB_TRANSCRIPT_OUT ({reason})")
+                publication_failed = True
+                code = 1
+        if code == 0:
             shutil.copytree(directory, run / "out", dirs_exist_ok=True)
     return {"source": source, "exit": code, "seconds": round(time.monotonic() - started, 3),
+            **({"publication_failed": True} if publication_failed else {}),
             "log": str(run / "logs" / log_name), "output": str(directory)}
 
 
@@ -1493,6 +1542,8 @@ def finish(args, run: Path, env: dict[str, str], settings: dict[str, str], *, mo
            repo: Path, base: str, head: str, number: int, pr_json: dict,
            sources: list[str] | None = None) -> int:
     home = engine_home()
+    if env.get("RB_TRANSCRIPT_OUT", "").strip():
+        env["RB_TRANSCRIPT_OUT"] = str(transcript_destination(home, env, run, repo))
     swarm = prepare_swarm(args, home, run, env, settings, repo, mode) if args.swarm_fallback_profile else None
     configure_runtime(args, env, run, repo, mode)
     public = public_env(env)
@@ -1554,10 +1605,10 @@ def review_attempts(args, home, run, env, settings, mode, repo, base, head, numb
     code = 1
     for index, (source, source_env) in enumerate(attempts):
         log_name = "reviewer.log" if index == 0 else f"reviewer-{source}.log"
-        result = run_attempt(home, source_env, run, args.quiet, source, index + 1, log_name)
+        result = run_attempt(home, source_env, run, args.quiet, source, index + 1, log_name, repo)
         results.append(result)
         code = result["exit"]
-        if code == 130:
+        if code == 130 or result.get("publication_failed"):
             break
         if code == 0:
             if index:
@@ -1582,6 +1633,7 @@ def review_attempts(args, home, run, env, settings, mode, repo, base, head, numb
         and settings.get("engine") == "claude-code"
         and swarm_fallback_enabled(args)
         and last is not None
+        and not last.get("publication_failed")
         and credential_failure(Path(last["log"]))
     ):
         # A profiled swarm owns all provider retries. Another invocation would
@@ -1603,11 +1655,11 @@ def review_attempts(args, home, run, env, settings, mode, repo, base, head, numb
                 provider_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", endpoint["provider"]).strip("-") or "provider"
                 log_name = "reviewer-swarm.log" if candidate_index == 0 else f"reviewer-swarm-{candidate_index}-{provider_slug}.log"
                 swarm_env = swarm.env if swarm else build_swarm_env(env, settings, endpoint, home)
-                result = run_attempt(home, swarm_env, run, args.quiet, "swarm", len(results) + 1, log_name)
+                result = run_attempt(home, swarm_env, run, args.quiet, "swarm", len(results) + 1, log_name, repo)
                 result.update(provider=endpoint["provider"], model=endpoint["model"], base_url=origin(endpoint["base_url"]))
                 results.append(result)
                 code = result["exit"]
-                if code == 130:
+                if code == 130 or result.get("publication_failed"):
                     break
                 if code == 0:
                     swarm_used = endpoint

@@ -50,6 +50,12 @@ if scenario == "pause":
         time.sleep(0.02)
 failed_token = scenario == "retry" and env.get("CLAUDE_CODE_OAUTH_TOKEN")
 failed = failed_token or scenario in ("failure", "exhausted")
+if env.get("RB_TRANSCRIPT_OUT") and scenario != "missing-transcript":
+    transcript = Path(env["RB_TRANSCRIPT_OUT"])
+    if scenario == "linked-transcript":
+        transcript.symlink_to(env["CALLS"])
+    else:
+        transcript.write_text(json.dumps({"attempt": "failed" if failed else "successful"}))
 if scenario == "exhausted":
     print("out of usage credits", file=sys.stderr)
 if failed_token:
@@ -244,6 +250,87 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(report["summary"]["cacheHitRate"], 0.82)
         self.assertEqual(report["summary"]["actualUsd"], 0.04)
         self.assertIsNone(report["summary"]["costPerConfirmedFindingUsd"])
+
+    def test_fallback_matches_the_model_before_the_final_focus(self):
+        args = ("--engine", "api", "--api-fallback", "same-model", "--model")
+        for model in ("org/flash", "org/flash@v2"):
+            with self.subTest(model=model):
+                seat = f"  {model}@tests  "
+                alternate = {"base_url": "https://two.example.test", "api_key": "alternate-secret", "model": model}
+                self.env["REV_ENGINE_API_FALLBACKS"] = json.dumps([alternate])
+                self.invoke(*args, seat)
+                self.assertEqual(self.records()[-1]["model"], seat)
+                self.assertEqual(self.records()[-1]["alternatives"], [model])
+                self.invoke(*args, "org/other@tests", expect=2)
+                self.invoke(*args, f"{model}@tests,org/other@maintainability", expect=2)
+        self.assertEqual(len(self.records()), 2)
+
+    def test_only_successful_attempt_replaces_configured_transcript(self):
+        (self.config / "claude-oauth-token").write_text("setup-secret")
+        (self.config / "env").write_text("RB_TRANSCRIPT_OUT=review.json\n")
+        target = self.engine / "review.json"
+        target.write_text("previous review")
+        target.chmod(0o644)
+        self.env["SCENARIO"] = "retry"
+        output = json.loads(self.invoke("--engine", "claude-code", "--json").stdout)
+        first, second = [Path(row["output"]) / "transcript.json" for row in output["meta"]["attempts"]]
+        self.assertEqual(json.loads(first.read_text()), {"attempt": "failed"})
+        self.assertEqual(json.loads(target.read_text()), {"attempt": "successful"})
+        self.assertEqual(target.read_bytes(), second.read_bytes())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.repo / target.name).exists())
+
+    def test_transcript_requires_success_and_valid_coverage(self):
+        target = self.root / "review.json"
+        self.env["RB_TRANSCRIPT_OUT"] = str(target)
+        for scenario in ("failure", "legacy", "incomplete", "bad-report", "malformed"):
+            with self.subTest(scenario=scenario):
+                self.env["SCENARIO"] = scenario
+                output = json.loads(self.invoke("--swarm", "--profile", "economy", "--json", expect=1).stdout)
+                run = Path(output["meta"]["run_dir"])
+                self.assertTrue((Path(output["meta"]["attempts"][0]["output"]) / "transcript.json").is_file())
+                self.assertFalse((run / "out/transcript.json").exists())
+                self.assertFalse(target.exists())
+
+    def test_transcript_publication_error_keeps_prior_file_and_attempt_usage(self):
+        target = self.root / "review.json"
+        target.write_text("previous review")
+        for scenario in ("missing-transcript", "linked-transcript"):
+            with self.subTest(scenario=scenario):
+                self.env.update(SCENARIO=scenario, RB_TRANSCRIPT_OUT=str(target))
+                result = self.invoke("--swarm", "--profile", "economy", "--json", expect=1)
+                self.assertIn("RB_TRANSCRIPT_OUT", result.stderr)
+                self.assertEqual(target.read_text(), "previous review")
+                meta = json.loads(result.stdout)["meta"]
+                self.assertEqual(meta["inference"]["inputTokens"], 90)
+                self.assertFalse((Path(meta["run_dir"]) / "out/findings.json").exists())
+
+    def test_transcript_rejects_symlinks_and_incremental_tree_writes(self):
+        original = self.root / "original"
+        original.write_text("unrelated")
+        link = self.root / "link"
+        link.symlink_to(original)
+        alias = self.root / "alias"
+        alias.symlink_to(self.repo)
+        for dst in (link, self.repo / "file", alias / "review.json"):
+            with self.subTest(destination=dst):
+                self.env["RB_TRANSCRIPT_OUT"] = str(dst)
+                result = self.invoke("--swarm", "--incremental", expect=2)
+                self.assertIn("RB_TRANSCRIPT_OUT", result.stderr)
+        self.assertEqual(original.read_text(), "unrelated")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+        self.assertFalse(self.calls.exists())
+
+    def test_transcript_cannot_replace_run_outputs_or_write_to_either_pr_tree(self):
+        run = self.root / "run"
+        (run / "out").mkdir(parents=True)
+        worktree = self.root / "worktree"
+        worktree.mkdir()
+        env = {"RB_REPO": str(worktree), "RB_CONFIG_INCREMENTAL": "on"}
+        for path in (run / "out/inference.csv", worktree / "review.json", self.repo / "review.json"):
+            with self.subTest(path=path), self.assertRaisesRegex(cli.Fail, "RB_TRANSCRIPT_OUT"):
+                cli.transcript_destination(self.engine, {**env, "RB_TRANSCRIPT_OUT": str(path)}, run, self.repo)
 
     def test_zero_calls_do_not_hide_usage_but_unknown_calls_do(self):
         (self.root / "out").mkdir()

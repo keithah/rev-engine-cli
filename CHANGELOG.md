@@ -29,3 +29,7 @@
   ambiguous counts unknown and show zero misses for fully cached input.
 - Applied `--full-review` before checking incremental prerequisites and
   recognized swarm settings from the environment and private config.
+- Fixed same-model failover for a single reviewer with an `@focus` suffix.
+  The reviewer keeps its focus and alternatives match the underlying model.
+- Restored `RB_TRANSCRIPT_OUT` for successful reviews. Failed attempts stay
+  isolated and only validated output replaces the private transcript.
