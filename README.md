@@ -10,10 +10,15 @@ reviewer runs as a plain Node program — no Docker image, no GitHub Action.
 
 ## Install
 
+For an isolated trial of inference profiles, follow [Try the pinned fork](#try-the-pinned-fork).
+For a new installation using upstream defaults, use Git, Python 3.9 or later
+and Node 24. These commands assume the destination paths are unused.
+
 ```sh
 git clone https://github.com/keithah/rev-engine-cli.git ~/work/rev-engine-cli
 git clone https://github.com/laude-institute/rev-engine.git ~/work/rev-engine
-ln -sf ~/work/rev-engine-cli/bin/rev-engine ~/.local/bin/rev-engine
+mkdir -p ~/.local/bin
+ln -s ~/work/rev-engine-cli/bin/rev-engine ~/.local/bin/rev-engine
 rev-engine doctor
 ```
 
@@ -28,26 +33,45 @@ Override locations with `REV_ENGINE_HOME`, `REV_ENGINE_CACHE` and `HERMES_HOME`.
 
 ### Try the pinned fork
 
-The default engine remains your existing checkout. The optional installer fetches
+Use Git, Python 3.9 or later and Node 24. The optional installer fetches
 the exact commit in `ENGINE_PIN` from the [fork](https://github.com/keithah/rev-engine)
 into `$REV_ENGINE_CACHE/engines/<commit>` (normally under `~/.cache/rev-engine`).
 It checks out a detached revision and leaves your engine, credentials and shell
-configuration alone. The flag goes **before** the subcommand.
+configuration alone. Each invocation with `--pinned-engine` checks that revision
+and refuses a dirty checkout. The flag goes **before** the subcommand.
+
+From the clean branch to review, use a fresh directory for the trial CLI.
+The clone and installer fetch code from GitHub. The dry run checks the
+inputs locally. Configure your model endpoint and key as described
+[below](#credentials), and substitute the exact model name your provider accepts.
 
 ```sh
-rev-engine install-engine
-rev-engine --pinned-engine branch --swarm --profile balanced --dry-run
-rev-engine --pinned-engine branch --swarm --profile balanced --token-report --cost-report
+trial="$HOME/.local/share/rev-engine-cli-trial"
+git clone --branch feature/inference-efficiency \
+  https://github.com/keithah/rev-engine-cli.git "$trial"
+review="$trial/bin/rev-engine"
+"$review" install-engine
+"$review" --pinned-engine branch --repo . --swarm --profile balanced \
+  --model deepseek/deepseek-v4.1-flash --swarm-concurrency 5 --dry-run
 ```
 
-To migrate, compare a full balanced review with the usual review of the same
-commit before trying economy or incremental mode. Use `--dry-run` first to check
-the model and endpoint. For local engine development, set `REV_ENGINE_HOME` to
-a separate checkout instead. To roll back, omit `--pinned-engine` and any
-optimization flags or environment settings. The original installation needs no
-repair. To update the pin, synchronize upstream in a development checkout, run
-the engine checks and wrapper tests, then change `ENGINE_PIN` to the reviewed
-40-character commit and rerun `install-engine`. Earlier pins stay isolated.
+**Migration.** Confirm the base, head, model and endpoint. Removing
+`--dry-run` starts a billable review. Add `--token-report --cost-report`.
+Compare the full balanced review to an existing review of the same commit
+before trying economy or incremental mode. Use `"$review"` in place of
+`rev-engine` in the examples below. For local engine development, omit
+`--pinned-engine` and set `REV_ENGINE_HOME` for the command.
+
+**Rollback.** Return to your previous CLI command and checkout. If keeping
+this CLI, omit `--pinned-engine`, remove trial flags and environment overrides,
+and restore any previous `REV_ENGINE_HOME`. To reuse an earlier pin, run
+`install-engine` from its matching CLI revision. Each pin stays isolated.
+
+**Updating the pin.** Follow the fork's
+[upstream sync procedure](https://github.com/keithah/rev-engine/blob/feature/inference-efficiency/docs/efficiency.md#synchronize-upstream)
+in a separate development checkout. After review and publication, update
+`ENGINE_PIN` to the full 40-character commit, run the [offline tests](#reports-and-local-checks)
+with that checkout, then rerun `install-engine` and the dry run.
 
 ### Credentials
 
@@ -242,7 +266,10 @@ its attempt directories, including failures, and promotes only successful
 review artifacts to `out/`. The combined `out/inference.json` and
 `out/inference.csv` include requests from failed attempts and any legacy
 preflight. Per-attempt paths and summaries are in `run.json` under `meta.attempts`.
-Count a shared run directory once when comparing total spend.
+For grouped usage, fallback costs and subscription allowances, read each
+optimized engine's `inference.json` under its attempt's `output` directory.
+With one attempt and no preflight these breakdowns also appear in the combined
+JSON. Count a shared run directory once when comparing total spend.
 
 For pricing, set `RB_CONFIG_PRICING` to a JSON object keyed by model or
 `origin/model`. For example, the **illustrative** entry
@@ -254,10 +281,17 @@ the estimate. Missing usage stays unknown. Older engines may supply only
 aggregate usage. Avoid publishing the cache, which includes private diffs
 and review artifacts.
 
-Offline regression tests require Git and the Python standard library only.
+From the CLI checkout, run the wrapper tests with Git and Python. Set
+`REV_ENGINE_HOME` to an optimized checkout with Node 24 available to include
+integration tests. These run the real engine on a temporary branch against two
+loopback chat fixtures, with an isolated home and synthetic keys. The tests
+exercise a failed request, same-model failover, independent verification,
+coverage, the severity gate and combined accounting. When the local checkout
+contains the pin, a file-only Git fetch tests installation and a pinned review.
 
 ```sh
-python3 -B -m unittest discover -s tests
+env -u REV_ENGINE_HOME python3 -B -m unittest discover -s tests
+REV_ENGINE_HOME=../rev-engine python3 -B -m unittest discover -s tests
 ```
 
 ### Modes

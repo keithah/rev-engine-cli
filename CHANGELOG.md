@@ -19,3 +19,6 @@
   custom request bodies out of run metadata.
 - Added offline tests covering failure handling, coverage, concurrency,
   credential changes, reports, installation and rollback.
+- Added optional integration tests for the pinned engine with local chat
+  fixtures and a disposable Git branch. Preserved provider breakdowns and
+  allowance usage for single attempts, plus request latency in the combined CSV.

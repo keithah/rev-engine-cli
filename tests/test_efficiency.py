@@ -74,6 +74,9 @@ if scenario != "legacy":
     row = {"request": 1, "provider": "https://example.test", "phase": "review", "caller": "reviewer",
            "inputTokens": summary["inputTokens"], "status": "failed" if failed else "ok"}
     attempts = [None] if scenario == "bad-report" else [row]
+    if scenario == "no-calls":
+        attempts = []
+        summary = {"coverage": {"completed": 2, "planned": 2}}
     Path(env["RB_INFERENCE_OUT"]).write_text(json.dumps({"summary": summary, "attempts": attempts}))
 sys.exit(1 if failed else 0)
 """
@@ -323,7 +326,7 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual([row["engine"] for row in self.records()], ["claude-code", "claude-code"])
 
     def test_failure_records_usage_without_promoting_output(self):
-        for scenario in ("failure", "incomplete", "missing", "legacy"):
+        for scenario in ("failure", "incomplete", "missing", "legacy", "no-calls"):
             with self.subTest(scenario=scenario):
                 self.env["SCENARIO"] = scenario
                 result = self.invoke("--swarm", "--profile", "maximum-quality", "--json", expect=1)
@@ -336,7 +339,9 @@ class WrapperTests(unittest.TestCase):
                 if scenario == "failure":
                     self.assertIsNone(meta["inference"]["actualUsd"])
                     self.assertEqual(meta["inference"]["inputTokens"], 10)
-        self.assertEqual(len(self.records()), 4)
+                if scenario == "no-calls":
+                    self.assertEqual(json.loads((run / "out/inference.json").read_text())["attempts"], [])
+        self.assertEqual(len(self.records()), 5)
 
     def test_pr_gate_and_prior(self):
         self.env["SCENARIO"] = "finding"
@@ -405,6 +410,7 @@ class WrapperTests(unittest.TestCase):
         self.assertNotEqual(covered, key())
 
     def test_pinned_install_stays_separate_and_refuses_changes(self):
+        self.assertRegex(cli.ENGINE_PIN, r"^[a-f0-9]{40}$")
         pin = self.git(self.engine, "rev-parse", "HEAD")
         with patch.multiple(cli, ENGINE_PIN=pin, ENGINE_FORK=self.engine.as_uri(), CACHE_HOME=self.cache), \
                 patch.dict(os.environ, self.env, clear=True):
@@ -425,6 +431,9 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(row["cachedTokens"], 15)
         self.assertEqual(row["uncachedTokens"], 5)
         self.assertEqual(row["outputTokens"], 1)
+
+    def test_original_engine_cost_field(self):
+        self.assertEqual(cli.legacy_usage({"cost_usd": 0.02})["actualUsd"], 0.02)
 
 
 if __name__ == "__main__":

@@ -56,7 +56,7 @@ from typing import NamedTuple
 
 DEFAULT_ENGINE_HOME = Path.home() / "work" / "rev-engine"
 CACHE_HOME = Path(os.environ.get("REV_ENGINE_CACHE", Path.home() / ".cache" / "rev-engine")).expanduser().absolute()
-ENGINE_PIN = "PENDING_ENGINE_SHA"
+ENGINE_PIN = "bd3239c46c5565c3b0e7f298c4770ab038c0bf7b"
 ENGINE_FORK = "https://github.com/keithah/rev-engine.git"
 PROFILES = ("balanced", "economy", "maximum-quality")
 LIMITS = ("swarm_concurrency", "provider_concurrency", "rpm", "tpm")
@@ -926,7 +926,7 @@ USAGE_KEYS = (
 )
 REPORT_FIELDS = (
     "reviewAttempt", "source", "request", "attempt", "caller", "phase", "provider", "model",
-    "hedged", "fallback", "status", "httpStatus", "latencyMs", "queueMs", "ttftMs",
+    "hedged", "fallback", "status", "httpStatus", "latencyMs", "requestLatencyMs", "queueMs", "ttftMs",
     "outputTokensPerSecond", *USAGE_KEYS,
 )
 
@@ -952,7 +952,7 @@ def legacy_usage(usage: dict) -> dict:
     return {
         "inputTokens": inputs, "cachedTokens": hits, "uncachedTokens": misses,
         "outputTokens": usage.get("completion_tokens", usage.get("output_tokens")),
-        "actualUsd": usage.get("cost"),
+        "actualUsd": usage.get("cost", usage.get("cost_usd")),
     }
 
 
@@ -961,9 +961,16 @@ def write_report(run: Path, meta: dict, preflights: list[dict]) -> dict:
     totals = list(preflights)
     requests = list(preflights)
     missing = 0
+    groups = {}
     for index, attempt in enumerate(meta["attempts"], 1):
         directory = Path(attempt["output"])
         report = load_json(directory / "inference.json") or {}
+        # A single engine's breakdown also describes the whole review. With
+        # multiple engines or preflights each breakdown stays with its attempt.
+        if not preflights and len(meta["attempts"]) == 1:
+            groups = {k: report[k] for k in (
+                "version", "allowances", "fallback", "byCaller", "byPhase", "byModel", "byProvider",
+            ) if k in report}
         summary = report.get("summary")
         if not isinstance(summary, dict):
             missing += 1
@@ -974,7 +981,8 @@ def write_report(run: Path, meta: dict, preflights: list[dict]) -> dict:
         attempt["usage"] = summary
         totals.append(summary)
         rows = report.get("attempts")
-        if not rows or not object_rows(rows):
+        # An empty list is a measured zero calls (e.g. a failed login).
+        if not object_rows(rows):
             rows = [{
                 **summary, "phase": "review", "status": "failed" if attempt["exit"] else "ok",
                 "latencyMs": round(attempt["seconds"] * 1000),
@@ -996,6 +1004,7 @@ def write_report(run: Path, meta: dict, preflights: list[dict]) -> dict:
     if cost is None:
         cost = combined["estimatedUsd"]
     combined.update(
+        succeeded=meta["exit"] == 0,
         cacheHitRate=cached / inputs if inputs and cached is not None else None,
         latencyMs=round(meta["seconds"] * 1000),
         coverage=last.get("coverage"), confirmedFindings=confirmed,
@@ -1003,7 +1012,7 @@ def write_report(run: Path, meta: dict, preflights: list[dict]) -> dict:
         missingReports=missing, preflights=len(preflights),
     )
     directory = run / "out"
-    payload = {"summary": combined, "attempts": requests}
+    payload = {**groups, "summary": combined, "attempts": requests}
     (directory / "inference.json").write_text(json.dumps(payload, indent=2) + "\n")
     with (directory / "inference.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=REPORT_FIELDS, extrasaction="ignore")
@@ -1344,12 +1353,14 @@ def run_attempt(home: Path, env: dict, run: Path, quiet: bool, source: str, inde
         summary = report.get("summary")
         coverage = summary.get("coverage") if isinstance(summary, dict) else None
         require_coverage = env.get("RB_CONFIG_PROFILE") and env.get("RB_CONFIG_SWARM") == "on"
+        calls = report.get("attempts")
         complete = (isinstance(coverage, dict) and type(coverage.get("planned")) is int
-                    and type(coverage.get("completed")) is int and coverage["completed"] == coverage["planned"] > 0)
+                    and type(coverage.get("completed")) is int and coverage["completed"] == coverage["planned"] > 0
+                    and summary.get("succeeded", True) is True and calls and object_rows(calls))
         if not all(object_rows(data.get("findings")) for data in (findings, details)):
             note("reviewer did not produce complete findings and details")
             code = 1
-        elif require_coverage and (not complete or not object_rows(report.get("attempts", []))):
+        elif require_coverage and not complete:
             note("reviewer did not report complete coverage and valid attempts")
             code = 1
         else:
